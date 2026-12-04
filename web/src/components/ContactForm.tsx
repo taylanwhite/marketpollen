@@ -119,35 +119,45 @@ function splitName(full: string): { firstName: string; lastName: string } {
   return { firstName: parts[0], lastName: parts.slice(1).join(' ') };
 }
 
-function readBusinessCardImage(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const image = new Image();
-    const reader = new FileReader();
+// Phone cameras take very large photos (a Galaxy A17 shoots up to 50MP).
+// Reading the original into a base64 data URL and decoding that kept several
+// full-size copies in memory at once, which can make a low-memory Android
+// phone close the app. Decode straight from the file instead, shrink it to
+// 1600px, and free each big copy as soon as it is no longer needed.
+async function readBusinessCardImage(file: File): Promise<string> {
+  const maxSide = 1600;
+  const objectUrl = URL.createObjectURL(file);
+  const image = new Image();
+  try {
+    image.decoding = 'async';
+    image.src = objectUrl;
+    try {
+      await image.decode();
+    } catch {
+      throw new Error('Could not load business card image');
+    }
+    const sourceWidth = image.naturalWidth;
+    const sourceHeight = image.naturalHeight;
+    if (!sourceWidth || !sourceHeight) throw new Error('Could not load business card image');
 
-    reader.onerror = () => reject(new Error('Could not read business card image'));
-    reader.onload = () => {
-      image.onerror = () => reject(new Error('Could not load business card image'));
-      image.onload = () => {
-        const maxSide = 1600;
-        const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
-        const width = Math.round(image.width * scale);
-        const height = Math.round(image.height * scale);
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Could not prepare business card image'));
-          return;
-        }
-        ctx.drawImage(image, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.82));
-      };
-      image.src = String(reader.result || '');
-    };
-
-    reader.readAsDataURL(file);
-  });
+    const scale = Math.min(1, maxSide / Math.max(sourceWidth, sourceHeight));
+    const width = Math.max(1, Math.round(sourceWidth * scale));
+    const height = Math.max(1, Math.round(sourceHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not prepare business card image');
+    ctx.drawImage(image, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+    // Let the browser drop the canvas memory right away.
+    canvas.width = 0;
+    canvas.height = 0;
+    return dataUrl;
+  } finally {
+    image.removeAttribute('src');
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) {
