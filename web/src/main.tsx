@@ -6,6 +6,7 @@ import './brand-colors.css'
 import theme from './theme'
 import './index.css'
 import App from './App.tsx'
+import { hasUnsavedVisit } from './utils/visitDraft'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -38,11 +39,24 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
       })
       .catch((err) => console.warn('Service worker registration failed', err));
 
+    // Don't reload out from under someone filling in a visit: wait until the
+    // app is next in the background with nothing unsaved, so they never see it.
     let reloading = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
+    let reloadWaiting = false;
+    const reloadNow = () => {
       if (reloading) return;
       reloading = true;
       window.location.reload();
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (reloadWaiting && document.hidden && !hasUnsavedVisit()) reloadNow();
+    });
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hasUnsavedVisit()) {
+        reloadWaiting = true;
+        return;
+      }
+      reloadNow();
     });
   });
 }

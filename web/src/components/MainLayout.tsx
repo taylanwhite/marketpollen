@@ -13,6 +13,11 @@ import { DemoBanner } from './DemoBanner';
 import { Store } from '../types';
 import { api } from '../api/client';
 import { prefetchOfflineAssets } from '../utils/prefetchOfflineAssets';
+import { useAuth } from '../contexts/AuthContext';
+import { visitDraftKey, loadVisitDraft } from '../utils/visitDraft';
+
+// Checked once per page load: MainLayout mounts again on every page.
+let checkedForOpenVisitDraft = false;
 import {
   AppBar,
   Box,
@@ -54,6 +59,19 @@ export function MainLayout({ children }: MainLayoutProps) {
   const [currentStore, setCurrentStore] = useState<Store | null>(null);
   const [hasMultipleStores, setHasMultipleStores] = useState(false);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const { userId } = useAuth();
+
+  // The page reloaded while "Log a visit" was open (the phone dropped the
+  // tab, the app updated, it was swiped closed): open it again. The form
+  // fills itself back in from the draft kept on the phone.
+  useEffect(() => {
+    const key = visitDraftKey(userId, permissions.currentStoreId);
+    if (!key || checkedForOpenVisitDraft) return;
+    checkedForOpenVisitDraft = true;
+    loadVisitDraft(key).then((draft) => {
+      if (draft?.open) setQuickAddOpen(true);
+    });
+  }, [userId, permissions.currentStoreId]);
 
   useEffect(() => {
     loadCurrentStore();

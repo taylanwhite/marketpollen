@@ -62,9 +62,47 @@ import {
   Person as PersonIcon,
   Badge as BusinessCardIcon,
   Storefront as StorefrontIcon,
+  Restore as RestoreIcon,
 } from '@mui/icons-material';
+import {
+  visitDraftKey,
+  loadVisitDraft,
+  saveVisitDraft,
+  clearVisitDraft,
+  setHasUnsavedVisit,
+  type VisitDraft,
+} from '../utils/visitDraft';
 
 type ReachoutType = 'meeting' | 'call' | 'email' | 'text' | 'other';
+
+// Longest Save will wait for the AI follow-up note before saving without it.
+const AI_NOTE_TIMEOUT_MS = 5_000;
+
+type FormDraft = VisitDraft<FormState, ContactProfileExtras, DonationData, AddressData, PendingContactFile>;
+
+function writeVisitDraft(key: string, draft: FormDraft, hasContent: boolean) {
+  if (hasContent) saveVisitDraft(key, draft);
+  else clearVisitDraft(key);
+}
+
+/** "3:12 PM" today, "Dec 8, 3:12 PM" on another day. */
+function formatDraftTime(savedAt: number): string {
+  const d = new Date(savedAt);
+  const today = d.toDateString() === new Date().toDateString();
+  return d.toLocaleString([], today
+    ? { hour: 'numeric', minute: '2-digit' }
+    : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out')), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
 
 interface ContactFormProps {
   onSuccess?: () => void;
@@ -262,6 +300,116 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
   const [error, setError] = useState('');
   const [success, setSuccess] = useState(false);
   const [successMessage, setSuccessMessage] = useState('Saved!');
+
+  // ─── Keep the form on this phone while it's filled in ──────────────────
+  // So a page reload (iPhone dropping a background tab, an app update, the
+  // app being swiped closed) doesn't lose the visit. See utils/visitDraft.ts.
+  const draftKey = visitDraftKey(userId, permissions.currentStoreId);
+  // The key whose draft has been looked up. Nothing is written before then,
+  // or the empty form would overwrite the draft about to be restored.
+  const [draftLoadedFor, setDraftLoadedFor] = useState<string | null>(null);
+  const [restoredDraftAt, setRestoredDraftAt] = useState<number | null>(null);
+  const latestDraftRef = useRef<{ key: string; draft: FormDraft; hasContent: boolean } | null>(null);
+
+  useEffect(() => {
+    if (!draftKey) return;
+    let cancelled = false;
+    loadVisitDraft(draftKey).then((saved) => {
+      if (cancelled) return;
+      if (saved) {
+        const d = saved as FormDraft;
+        setRawNotes(d.rawNotes);
+        // Keep the fields open if going offline already opened them.
+        setHasExtracted((shown) => shown || d.hasExtracted);
+        setForm(d.form);
+        setProfile(d.profile);
+        setIncludeDonation(d.includeDonation);
+        setDonationData(d.donationData);
+        setSelectedBusinessIds(d.selectedBusinessIds);
+        setShowNewBusiness(d.showNewBusiness);
+        setNewBusinessName(d.newBusinessName);
+        setNewBusinessAddress(d.newBusinessAddress);
+        setNewBusinessPlaceId(d.newBusinessPlaceId);
+        newBusinessPlaceNameRef.current = d.newBusinessPlaceName;
+        setHasBusinessCardDraft(d.hasBusinessCardDraft);
+        setPendingBusinessCardFile(d.pendingBusinessCardFile);
+        setRestoredDraftAt(d.savedAt);
+      }
+      setDraftLoadedFor(draftKey);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [draftKey]);
+
+  // Anything the marketer typed or chose. A business picked on its own (the
+  // Contacts page pre-fills one) isn't worth keeping.
+  const hasDraftContent = Boolean(
+    rawNotes.trim() ||
+    form.name.trim() ||
+    form.email.trim() ||
+    form.phone.trim() ||
+    form.personalDetails.trim() ||
+    form.reachoutNote.trim() ||
+    form.followUpChoice !== 'unset' ||
+    newBusinessName.trim() ||
+    includeDonation ||
+    pendingBusinessCardFile
+  );
+
+  useEffect(() => {
+    if (!draftKey || draftLoadedFor !== draftKey) return;
+    const draft: FormDraft = {
+      version: 1,
+      savedAt: Date.now(),
+      open: true,
+      rawNotes,
+      hasExtracted,
+      form,
+      profile,
+      includeDonation,
+      donationData,
+      selectedBusinessIds,
+      showNewBusiness,
+      newBusinessName,
+      newBusinessAddress,
+      newBusinessPlaceId,
+      newBusinessPlaceName: newBusinessPlaceNameRef.current,
+      hasBusinessCardDraft,
+      pendingBusinessCardFile,
+    };
+    latestDraftRef.current = { key: draftKey, draft, hasContent: hasDraftContent };
+    setHasUnsavedVisit(hasDraftContent);
+    const timer = setTimeout(() => writeVisitDraft(draftKey, draft, hasDraftContent), 400);
+    return () => clearTimeout(timer);
+  }, [
+    draftKey, draftLoadedFor, hasDraftContent, rawNotes, hasExtracted, form, profile, includeDonation,
+    donationData, selectedBusinessIds, showNewBusiness, newBusinessName, newBusinessAddress,
+    newBusinessPlaceId, hasBusinessCardDraft, pendingBusinessCardFile,
+  ]);
+
+  useEffect(() => {
+    // Write right away when the app goes to the background: the phone may
+    // drop the page before the short wait above is over.
+    const flush = () => {
+      const latest = latestDraftRef.current;
+      if (latest) writeVisitDraft(latest.key, latest.draft, latest.hasContent);
+    };
+    const onVisibility = () => {
+      if (document.hidden) flush();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flush);
+      // Closed on purpose: keep what was typed for next time, but don't
+      // reopen the form by itself.
+      const latest = latestDraftRef.current;
+      if (latest) writeVisitDraft(latest.key, { ...latest.draft, open: false }, latest.hasContent);
+      setHasUnsavedVisit(false);
+    };
+  }, []);
 
   // Hydrate the businesses list whenever the active store changes
   useEffect(() => {
@@ -567,6 +715,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
   };
 
   const handleClear = () => {
+    setRestoredDraftAt(null);
     setRawNotes('');
     setHasExtracted(false);
     setForm({
@@ -760,8 +909,10 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         suggestedFollowUpPriority = 'medium';
         suggestedFollowUpMethod = form.email ? 'email' : form.phone ? 'call' : 'meeting';
         try {
-          if (navigator.onLine) {
-            const aiSuggestion = await generateFollowUpSuggestion({
+          // The phone reports "online" even on one dead bar, so go by our own
+          // reachability check, and never let the note hold up the save.
+          if (isOnline) {
+            const aiSuggestion = await withTimeout(generateFollowUpSuggestion({
               firstName: firstName || undefined,
               lastName: lastName || undefined,
               reachouts: [
@@ -776,7 +927,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
               status: 'new',
               email: form.email || undefined,
               phone: form.phone || undefined,
-            });
+            }), AI_NOTE_TIMEOUT_MS);
             suggestedFollowUpMethod = aiSuggestion.suggestedMethod || suggestedFollowUpMethod;
             suggestedFollowUpNote = aiSuggestion.message || null;
             suggestedFollowUpPriority = aiSuggestion.priority || 'medium';
@@ -786,10 +937,16 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         }
       }
 
+      // Set when any step had no service and was stored on the phone to send later.
+      let savedOffline = false;
+      const noteQueued = (result: unknown) => {
+        if (result === null) savedOffline = true;
+      };
+
       // Step 2 — create the contact. Pass a client-generated UUID so the
       // POST is idempotent on retry and the rest of the chain can run
       // immediately (even offline) referencing this id.
-      await api.queuePost(`/contacts?storeId=${storeId}`, {
+      noteQueued(await api.queuePost(`/contacts?storeId=${storeId}`, {
         id: newContactId,
         businessId: businessIdForSave,
         firstName: firstName || null,
@@ -800,34 +957,34 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         status: 'new',
         businessIds: businessIdsForSave,
         ...contactProfilePayload(profile),
-      }, { label: `New contact · ${contactName}` });
+      }, { label: `New contact · ${contactName}` }));
 
       if (pendingBusinessCardFile) {
-        await api.queuePost(`/contacts/${newContactId}/files`, {
+        noteQueued(await api.queuePost(`/contacts/${newContactId}/files`, {
           id: pendingBusinessCardFile.id,
           name: pendingBusinessCardFile.name,
           dataUrl: pendingBusinessCardFile.dataUrl,
           mimeType: pendingBusinessCardFile.mimeType,
           size: pendingBusinessCardFile.size,
-        }, { label: `Attach file · ${pendingBusinessCardFile.name}` });
+        }, { label: `Attach file · ${pendingBusinessCardFile.name}` }));
       }
 
       // Step 3 — attach the initial reachout + follow-up suggestion. PATCH
       // bodies send the full reachouts array, which makes them idempotent.
-      await api.queuePatch(`/contacts/${newContactId}`, {
+      noteQueued(await api.queuePatch(`/contacts/${newContactId}`, {
         suggestedFollowUpDate: suggestedFollowUpDate ? suggestedFollowUpDate.toISOString() : null,
         suggestedFollowUpMethod: suggestedFollowUpMethod || null,
         suggestedFollowUpNote: suggestedFollowUpNote || null,
         suggestedFollowUpPriority: suggestedFollowUpPriority || null,
         lastReachoutDate: now.toISOString(),
         reachouts: [initialReachout],
-      }, { label: `Log visit · ${contactName}` });
+      }, { label: `Log visit · ${contactName}` }));
 
       // Step 4 — log the reachout on the calendar so it appears in history
       if (form.reachoutNote || rawNotes) {
         const normalizedNow = new Date(now);
         normalizedNow.setHours(0, 0, 0, 0);
-        await api.queuePost(`/calendar-events?storeId=${storeId}`, {
+        noteQueued(await api.queuePost(`/calendar-events?storeId=${storeId}`, {
           id: reachoutLogEventId,
           title: `Reachout: ${firstName || lastName || 'New Contact'}`,
           description: form.reachoutNote || rawNotes || null,
@@ -838,7 +995,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
           priority: 'medium',
           status: 'completed',
           createdBy: userId,
-        }, { label: `Reachout log · ${contactName}` });
+        }, { label: `Reachout log · ${contactName}` }));
       }
 
       // Step 5 — schedule the follow-up event. Creating this event is what
@@ -847,7 +1004,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         const followUpEventId = crypto.randomUUID();
         const normalizedDate = new Date(suggestedFollowUpDate);
         normalizedDate.setHours(0, 0, 0, 0);
-        await api.queuePost(`/calendar-events?storeId=${storeId}`, {
+        noteQueued(await api.queuePost(`/calendar-events?storeId=${storeId}`, {
           id: followUpEventId,
           title: `Follow-up: ${contactName}`,
           description: suggestedFollowUpNote || `Follow up with ${contactName}`,
@@ -858,7 +1015,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
           priority: suggestedFollowUpPriority || 'medium',
           status: 'scheduled',
           createdBy: userId,
-        }, { label: `Schedule follow-up · ${contactName}` });
+        }, { label: `Schedule follow-up · ${contactName}` }));
       }
 
       // Donation tracker animation (only when mouths were actually given)
@@ -870,9 +1027,8 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
       bumpDataVersion();
 
       // Tailor the success toast to what actually happened
-      const wasOffline = !navigator.onLine;
       const parts: string[] = [];
-      if (wasOffline) {
+      if (savedOffline) {
         parts.push('Saved offline');
       } else {
         parts.push('Saved');
@@ -930,6 +1086,21 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         feature="AI fields & dictation"
         message="No service — AI fields and dictation are paused. Type your visit below and tap Save; it'll sync when you're back."
       />
+
+      {restoredDraftAt && (
+        <Alert
+          severity="info"
+          icon={<RestoreIcon fontSize="small" />}
+          action={
+            <Button color="inherit" size="small" onClick={handleClear} disabled={loading} sx={{ whiteSpace: 'nowrap' }}>
+              Start over
+            </Button>
+          }
+          sx={{ alignItems: 'center' }}
+        >
+          Picked up your unsaved visit from {formatDraftTime(restoredDraftAt)}.
+        </Alert>
+      )}
 
       {/* With more than one store, say which one this visit is saved to. */}
       {savingToStore && (

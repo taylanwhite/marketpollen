@@ -1,15 +1,20 @@
 /**
  * Thin IndexedDB wrapper. No external dependencies.
  *
- * Two stores:
+ * Three stores:
  *  - "outbox": pending writes (POST/PATCH/DELETE) waiting to sync
  *  - "cache":  cached GET responses for offline reads
+ *  - "drafts": forms being filled in, so a page reload doesn't lose them
+ *
+ * The whole database is deleted at sign-out (clearLocalData.ts), so nothing
+ * here carries over to the next person on a shared phone.
  */
 
 const DB_NAME = 'marketpollen';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const OUTBOX_STORE = 'outbox';
 const CACHE_STORE = 'cache';
+const DRAFTS_STORE = 'drafts';
 
 export interface OutboxEntry {
   id: string;
@@ -43,9 +48,23 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(CACHE_STORE)) {
         db.createObjectStore(CACHE_STORE, { keyPath: 'url' });
       }
+      if (!db.objectStoreNames.contains(DRAFTS_STORE)) {
+        db.createObjectStore(DRAFTS_STORE);
+      }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      // Let a newer version of the app (another tab) upgrade the database.
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null; // let the next call try again
+      reject(req.error);
+    };
   });
   return dbPromise;
 }
@@ -112,6 +131,24 @@ export async function cacheDelete(url: string): Promise<void> {
 export async function cacheClear(): Promise<void> {
   const store = await tx(CACHE_STORE, 'readwrite');
   await reqAsync(store.clear());
+}
+
+// ---------------- Drafts ----------------
+
+export async function draftGet<T>(key: string): Promise<T | null> {
+  const store = await tx(DRAFTS_STORE, 'readonly');
+  const value = await reqAsync(store.get(key));
+  return (value as T | undefined) ?? null;
+}
+
+export async function draftPut(key: string, value: unknown): Promise<void> {
+  const store = await tx(DRAFTS_STORE, 'readwrite');
+  await reqAsync(store.put(value, key));
+}
+
+export async function draftDelete(key: string): Promise<void> {
+  const store = await tx(DRAFTS_STORE, 'readwrite');
+  await reqAsync(store.delete(key));
 }
 
 /**

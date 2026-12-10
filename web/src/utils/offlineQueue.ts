@@ -24,7 +24,6 @@ import {
   outboxAll,
   outboxDelete,
   outboxUpdate,
-  outboxCount,
   cachePut,
   cacheGet,
   genId,
@@ -35,6 +34,11 @@ type Listener = () => void;
 
 const listeners: Set<Listener> = new Set();
 let pendingCount = 0;
+// Entries still waiting to be sent (not parked after a server error). While
+// any exist, new saves join the queue behind them so they reach the server in
+// order: a visit's "log reachout" must never land before its "new contact".
+let waitingCount = 0;
+let drainRequested = false;
 let lastError: string | null = null;
 let isDraining = false;
 let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -198,6 +202,61 @@ export function setOfflineTokenGetter(getter: () => Promise<string | null>) {
   tokenGetter = getter;
 }
 
+// Clerk session tokens only last about a minute. Once the cached one has
+// expired, getting a new one needs the network, so with no service Clerk
+// throws (ClerkOfflineError) or keeps retrying. Before this was handled, every
+// save made more than a minute into a dead zone failed before it could be
+// queued.
+const TOKEN_TIMEOUT_MS = 4_000;
+
+export interface TokenResult {
+  token: string | null;
+  /** True when Clerk threw or took too long: treat like no service. */
+  failed: boolean;
+}
+
+/** Get the sign-in token without ever throwing or hanging. */
+export async function getTokenSafe(): Promise<TokenResult> {
+  if (!tokenGetter) return { token: null, failed: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const token = await Promise.race([
+      tokenGetter(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('token timeout')), TOKEN_TIMEOUT_MS);
+      }),
+    ]);
+    return { token, failed: false };
+  } catch {
+    return { token: null, failed: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// How long a request may take before we give up on it. A phone with one bar
+// often never answers at all, which used to leave Save spinning forever.
+// A save the marketer is waiting on gets a short limit and is then queued;
+// the queue itself, which nobody is watching, waits longer so a slow upload
+// (like a business card photo) can still get through.
+const SAVE_TIMEOUT_MS = 8_000;
+const READ_TIMEOUT_MS = 10_000;
+const DRAIN_TIMEOUT_MS = 60_000;
+
+/** fetch() with a time limit. A timeout throws a TypeError, like a dropped connection. */
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted) throw new TypeError('Network request timed out');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function notify() {
   listeners.forEach((l) => l());
 }
@@ -226,7 +285,9 @@ export function getSyncedCount(): number {
 }
 
 async function refreshCount() {
-  pendingCount = await outboxCount();
+  const all = await outboxAll();
+  pendingCount = all.length;
+  waitingCount = all.filter((e) => !e.lastError).length;
   notify();
 }
 
@@ -287,34 +348,7 @@ interface SendOptions {
  * outbox and return null (caller should treat this as a successful queue).
  */
 export async function enqueueOrSend<T = unknown>(opts: SendOptions): Promise<T | null> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (tokenGetter) {
-    const token = await tokenGetter();
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-  }
-
-  // Try the network first. We treat ANY thrown error (which fetch only throws
-  // for true network failures) as "queue it". HTTP errors (4xx/5xx) still
-  // propagate so the caller sees validation errors normally when online.
-  try {
-    const res = await fetch(opts.url, {
-      method: opts.method,
-      headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    });
-    if (res.status === 204) return undefined as T;
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || data.message || res.statusText);
-    }
-    return data as T;
-  } catch (err) {
-    if (!isNetworkError(err)) {
-      // Real server error — bubble up, don't queue
-      throw err;
-    }
-
-    // Persist and resolve with null (caller treats as queued)
+  const queueIt = async (): Promise<null> => {
     const entry: OutboxEntry = {
       id: genId(),
       method: opts.method,
@@ -331,6 +365,45 @@ export async function enqueueOrSend<T = unknown>(opts: SendOptions): Promise<T |
       drain().catch(() => {});
     }, BACKOFF_MS[1]);
     return null;
+  };
+
+  // Earlier saves are still waiting: go behind them to keep the order.
+  if (waitingCount > 0) return queueIt();
+
+  const { token, failed } = await getTokenSafe();
+  if (failed) {
+    // No token without service. Queue it; the drain gets a fresh token later.
+    pingNow().catch(() => {});
+    return queueIt();
+  }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  // Try the network first. A dropped connection or a request that takes too
+  // long is queued. HTTP errors (4xx/5xx) still propagate so the caller sees
+  // validation errors normally when online.
+  try {
+    const res = await fetchWithTimeout(opts.url, {
+      method: opts.method,
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    }, SAVE_TIMEOUT_MS);
+    if (res.status === 204) return undefined as T;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || data.message || res.statusText);
+    }
+    return data as T;
+  } catch (err) {
+    if (!isNetworkError(err)) {
+      // Real server error — bubble up, don't queue
+      throw err;
+    }
+    // The request may have reached the server before timing out. Resending
+    // it is safe: creates carry a client id and the server returns the
+    // existing row, and PATCHes send the full object.
+    pingNow().catch(() => {});
+    return queueIt();
   }
 }
 
@@ -339,8 +412,13 @@ export async function enqueueOrSend<T = unknown>(opts: SendOptions): Promise<T |
  * (so we preserve order). Uses per-entry exponential backoff.
  */
 export async function drain(): Promise<void> {
-  if (isDraining) return;
+  if (isDraining) {
+    // Something was queued mid-drain; go round again when this one ends.
+    drainRequested = true;
+    return;
+  }
   isDraining = true;
+  drainRequested = false;
   lastError = null;
   notify();
 
@@ -354,18 +432,23 @@ export async function drain(): Promise<void> {
         continue;
       }
 
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (tokenGetter) {
-        const token = await tokenGetter();
-        if (token) headers['Authorization'] = `Bearer ${token}`;
+      const { token, failed } = await getTokenSafe();
+      if (failed) {
+        // Can't get a sign-in token yet; try again shortly.
+        setTimeout(() => {
+          drain().catch(() => {});
+        }, 15_000);
+        break;
       }
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
 
       try {
-        const res = await fetch(entry.url, {
+        const res = await fetchWithTimeout(entry.url, {
           method: entry.method,
           headers,
           body: entry.body !== undefined ? JSON.stringify(entry.body) : undefined,
-        });
+        }, DRAIN_TIMEOUT_MS);
         if (!res.ok && res.status !== 204) {
           // HTTP error — treat as fatal for this entry (likely auth or validation)
           const txt = await res.text().catch(() => '');
@@ -394,7 +477,7 @@ export async function drain(): Promise<void> {
         };
         await outboxUpdate(next);
         lastError = next.lastError ?? null;
-        notify();
+        await refreshCount();
         // Try the next entry — don't let one bad write block the rest
         continue;
       }
@@ -402,6 +485,12 @@ export async function drain(): Promise<void> {
   } finally {
     isDraining = false;
     notify();
+    if (drainRequested) {
+      drainRequested = false;
+      setTimeout(() => {
+        drain().catch(() => {});
+      }, 0);
+    }
   }
 }
 
@@ -423,15 +512,12 @@ export async function retryAll(): Promise<void> {
  * and we have a cached value, return it; otherwise re-throw.
  */
 export async function cachedGet<T>(url: string): Promise<T> {
-  if (tokenGetter) {
-    // touch to keep variable used; auth header attached below
-  }
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (tokenGetter) {
-    const token = await tokenGetter();
+  const fromNetwork = (async (): Promise<T> => {
+    const { token, failed } = await getTokenSafe();
+    // No token without service: fall back to the cached copy below.
+    if (failed) throw new TypeError('No service');
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (token) headers['Authorization'] = `Bearer ${token}`;
-  }
-  try {
     const res = await fetch(url, { method: 'GET', headers });
     if (res.status === 204) return undefined as T;
     const data = await res.json().catch(() => ({}));
@@ -439,11 +525,37 @@ export async function cachedGet<T>(url: string): Promise<T> {
     // Best-effort cache; ignore IDB failures (e.g. private-mode Safari)
     cachePut(url, data).catch(() => {});
     return data as T;
+  })();
+
+  // On one bar the request may never answer. After READ_TIMEOUT_MS, show the
+  // cached copy if there is one (the request keeps going and refreshes the
+  // cache if it finishes). With nothing cached, keep waiting for the network,
+  // so a slow but working page still loads.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slowFallback = new Promise<T>((resolve) => {
+    timer = setTimeout(() => {
+      cacheGet<T>(url)
+        .then((cached) => {
+          if (cached !== null) {
+            pingNow().catch(() => {});
+            resolve(cached);
+          }
+        })
+        .catch(() => {});
+    }, READ_TIMEOUT_MS);
+  });
+  fromNetwork.catch(() => {}); // the race below may not be the one to observe a failure
+
+  try {
+    return await Promise.race([fromNetwork, slowFallback]);
   } catch (err) {
     if (!isNetworkError(err)) throw err;
-    const cached = await cacheGet<T>(url);
+    pingNow().catch(() => {});
+    const cached = await cacheGet<T>(url).catch(() => null);
     if (cached !== null) return cached;
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

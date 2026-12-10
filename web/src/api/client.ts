@@ -11,18 +11,10 @@
  * everything else (admin actions, RPC-style calls that need a response).
  */
 
-import { enqueueOrSend, cachedGet, setOfflineTokenGetter, pingNow } from '../utils/offlineQueue';
-
-let tokenGetter: (() => Promise<string | null>) | null = null;
+import { enqueueOrSend, cachedGet, setOfflineTokenGetter, pingNow, getTokenSafe } from '../utils/offlineQueue';
 
 export function setTokenGetter(getter: () => Promise<string | null>) {
-  tokenGetter = getter;
   setOfflineTokenGetter(getter);
-}
-
-async function getToken(): Promise<string | null> {
-  if (!tokenGetter) return null;
-  return tokenGetter();
 }
 
 function resolveUrl(path: string): string {
@@ -41,16 +33,19 @@ async function request<T = unknown>(
   path: string,
   options: { method?: string; body?: object; headers?: HeadersInit } = {}
 ): Promise<T> {
-  const token = await getToken();
   const headers: HeadersInit = {
     'Content-Type': 'application/json',
     ...options.headers,
   };
-  if (token) (headers as Record<string, string>)['Authorization'] = `Bearer ${token}`;
-
   const url = resolveUrl(path);
   const body = options.body !== undefined ? JSON.stringify(options.body) : undefined;
   try {
+    // Clerk can't renew the sign-in token without service; report that as
+    // no service rather than a Clerk error.
+    const { token, failed } = await getTokenSafe();
+    if (failed) throw new TypeError('No service');
+    if (token) (headers as Record<string, string>)['Authorization'] = `Bearer ${token}`;
+
     const res = await fetch(url, {
       method: options.method ?? 'GET',
       headers,
