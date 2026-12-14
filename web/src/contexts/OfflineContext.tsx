@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, ReactNode, useCallback } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, ReactNode, useCallback } from 'react';
 import {
   subscribe,
   getPendingCount,
@@ -15,7 +15,7 @@ interface OfflineContextValue {
   pendingCount: number;
   lastError: string | null;
   /**
-   * Monotonically increases each time a queued mutation lands on the server.
+   * Goes up after each sync run that landed at least one queued save.
    * Subscribe to this in data-loading effects so offline writes become
    * visible the moment the queue catches up.
    */
@@ -48,13 +48,32 @@ export function OfflineProvider({ children }: OfflineProviderProps) {
   const [syncedCount, setSyncedCount] = useState<number>(getSyncedCount());
   const [pending, setPending] = useState<OutboxEntry[]>([]);
 
-  const refreshPending = useCallback(async () => {
-    try {
-      const all = await outboxAll();
-      setPending(all);
-    } catch (err) {
-      console.warn('Failed to load outbox snapshot', err);
+  // Every queue change calls this (once per save while a backlog sends), and
+  // reading the outbox loads every queued body, photos included. So reads
+  // never overlap, and calls made during one get a single read half a second
+  // after it: at most two reads a second however fast saves go out.
+  const reading = useRef<Promise<void> | null>(null);
+  const readAgain = useRef(false);
+  const refreshPending = useCallback((): Promise<void> => {
+    if (reading.current) {
+      readAgain.current = true;
+      return reading.current;
     }
+    reading.current = (async () => {
+      for (;;) {
+        readAgain.current = false;
+        try {
+          setPending(await outboxAll());
+        } catch (err) {
+          console.warn('Failed to load outbox snapshot', err);
+        }
+        if (!readAgain.current) break;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    })().finally(() => {
+      reading.current = null;
+    });
+    return reading.current;
   }, []);
 
   useEffect(() => {

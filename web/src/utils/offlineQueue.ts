@@ -7,8 +7,14 @@
  *    immediately. If it fails because we appear to be offline, we persist the
  *    mutation to the IndexedDB outbox and resolve with `null` so the caller can
  *    apply an optimistic update.
- *  - The drain loop runs whenever we transition online or a new entry is
- *    enqueued, and uses exponential backoff per-entry on persistent failures.
+ *  - The drain loop runs when we come back online, when a new entry is
+ *    enqueued, when the app opens, and on each heartbeat while anything is
+ *    waiting. It sends entries in order and backs off per entry on failures.
+ *  - One entry must never hold up the rest for good. A server error puts it
+ *    aside at once. A request that times out or drops while our server is
+ *    answering is tried a few times, then put aside too. Entries put aside are
+ *    still retried now and then, and listed with their reason in the sync
+ *    popup.
  *  - GET responses are cached so screens still render when offline.
  *
  * Idempotency note: PATCH operations that send the full updated object (the
@@ -42,13 +48,38 @@ let drainRequested = false;
 let lastError: string | null = null;
 let isDraining = false;
 let isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
-// Monotonically increases each time an entry is successfully drained from
-// the outbox to the server. UI layers subscribe to this so saves made
-// offline immediately become visible once the queue catches up.
+// Goes up by one after each drain run that sent at least one entry to the
+// server. UI layers subscribe to this so saves made offline become visible
+// once the queue catches up.
 let syncedCount = 0;
 
-// Per-entry retry backoff (ms): 0, 2s, 5s, 15s, 30s, then cap at 60s
-const BACKOFF_MS = [0, 2_000, 5_000, 15_000, 30_000, 60_000];
+// Waits before trying an entry again ("Retry now" skips them). Still in line:
+// 2s, then 5s. Put aside: 1 minute, doubling to at most 15, so a save the
+// server keeps turning away (a store that's archived, say) isn't resent all
+// day, and the heartbeat can't resend it every 25s.
+const IN_LINE_RETRY_MS = [2_000, 5_000];
+const PUT_ASIDE_FIRST_RETRY_MS = 60_000;
+const PUT_ASIDE_MAX_RETRY_MS = 900_000;
+
+// A request that times out or drops while our server answers the health check
+// is tried this many times, then put aside so the saves behind it can go.
+// On 2026-12-11 one such save held up 87 others on a manager's phone for days.
+const STUCK_AFTER_ATTEMPTS = 3;
+
+// Shown in the sync popup when our server answers but Clerk won't give a
+// sign-in token, so nothing can be sent.
+const SIGN_IN_PROBLEM =
+  "Couldn't confirm your sign-in. Reload MarketPollen to send these; they stay saved on this phone.";
+
+/** A reply from our server that wasn't a success. Never mistaken for no service. */
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
 
 // ─── Active reachability probing ───────────────────────────────────────────
 //
@@ -139,9 +170,11 @@ async function runProbeAndUpdate(): Promise<void> {
     if (!isOnline) {
       isOnline = true;
       notify();
-      // Reconnected — drain any pending writes immediately.
-      drain().catch(() => {});
     }
+    // Send anything waiting: on reconnect, but also when the app opens, comes
+    // back to the front, or on the heartbeat. Before, saves left from an
+    // earlier visit sat on the phone until the marketer saved something new.
+    if (pendingCount > 0) drain().catch(() => {});
   } else {
     consecutiveOfflineProbes += 1;
     if (isOnline) {
@@ -200,6 +233,12 @@ function scheduleNextProbe(): void {
 let tokenGetter: (() => Promise<string | null>) | null = null;
 export function setOfflineTokenGetter(getter: () => Promise<string | null>) {
   tokenGetter = getter;
+  // The drain waits for this on app open; send anything left from last time.
+  refreshCount()
+    .then(() => {
+      if (pendingCount > 0 && isOnline) drain().catch(() => {});
+    })
+    .catch(() => {});
 }
 
 // Clerk session tokens only last about a minute. Once the cached one has
@@ -243,18 +282,87 @@ const SAVE_TIMEOUT_MS = 8_000;
 const READ_TIMEOUT_MS = 10_000;
 const DRAIN_TIMEOUT_MS = 60_000;
 
-/** fetch() with a time limit. A timeout throws a TypeError, like a dropped connection. */
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+const TIMED_OUT_MESSAGE = 'Network request timed out';
+
+/**
+ * fetch() with a time limit that covers reading the reply too, so a reply that
+ * stops halfway can't leave a save (or the whole queue) waiting forever. A
+ * timeout throws a TypeError, like a dropped connection.
+ */
+async function fetchWithTimeout<T>(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  read: (res: Response) => Promise<T>,
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    return await read(res);
   } catch (err) {
-    if (controller.signal.aborted) throw new TypeError('Network request timed out');
+    if (controller.signal.aborted) throw new TypeError(TIMED_OUT_MESSAGE);
     throw err;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Read a JSON reply. An empty or non-JSON body gives {}. */
+async function readJson(res: Response): Promise<Record<string, unknown>> {
+  const text = await res.text();
+  if (!text) return {};
+  try {
+    const data = JSON.parse(text);
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Throw an HttpError for a reply that isn't a success. */
+async function throwIfHttpError(res: Response): Promise<void> {
+  if (res.ok || res.status === 204) return;
+  const data = await readJson(res).catch(() => ({} as Record<string, unknown>));
+  const message = data.error || data.message || res.statusText || 'Request failed';
+  throw new HttpError(res.status, `${String(message)} (${res.status})`);
+}
+
+/** Why a request that never got a reply failed, in words for the sync popup. */
+function describeNoReply(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  if (message === TIMED_OUT_MESSAGE) return 'Took over a minute to send';
+  return `Didn't go through (${message || 'connection dropped'})`;
+}
+
+// One pending drain timer. When asked twice, the sooner time wins.
+let drainTimer: ReturnType<typeof setTimeout> | null = null;
+let drainTimerDueAt = 0;
+function drainSoon(ms: number): void {
+  const dueAt = Date.now() + ms;
+  if (drainTimer && drainTimerDueAt <= dueAt) return;
+  if (drainTimer) clearTimeout(drainTimer);
+  drainTimerDueAt = dueAt;
+  drainTimer = setTimeout(() => {
+    drainTimer = null;
+    drain().catch(() => {});
+  }, ms);
+}
+
+/** The wait after this entry's last failed try. */
+function retryWaitMs(entry: OutboxEntry): number {
+  if (entry.lastError) {
+    const doublings = Math.max(0, entry.attempts - 1);
+    return Math.min(PUT_ASIDE_MAX_RETRY_MS, PUT_ASIDE_FIRST_RETRY_MS * 2 ** doublings);
+  }
+  return IN_LINE_RETRY_MS[Math.min(Math.max(entry.attempts, 1), IN_LINE_RETRY_MS.length) - 1];
+}
+
+/** How long until this entry may be tried again (0 = now). */
+function retryWaitLeft(entry: OutboxEntry): number {
+  // Entries put aside before lastAttemptAt was recorded are tried right away.
+  if (entry.attempts === 0 || !entry.lastAttemptAt) return 0;
+  return Math.max(0, entry.lastAttemptAt + retryWaitMs(entry) - Date.now());
 }
 
 function notify() {
@@ -284,11 +392,28 @@ export function getSyncedCount(): number {
   return syncedCount;
 }
 
-async function refreshCount() {
-  const all = await outboxAll();
-  pendingCount = all.length;
-  waitingCount = all.filter((e) => !e.lastError).length;
-  notify();
+// Reading the outbox loads every queued body, business card photos included,
+// so recounts never overlap: a call made while one runs gets one more run
+// after it, and its promise settles once that run has seen its change.
+let recount: Promise<void> | null = null;
+let recountAgain = false;
+function refreshCount(): Promise<void> {
+  if (recount) {
+    recountAgain = true;
+    return recount;
+  }
+  recount = (async () => {
+    do {
+      recountAgain = false;
+      const all = await outboxAll();
+      pendingCount = all.length;
+      waitingCount = all.filter((e) => !e.lastError).length;
+      notify();
+    } while (recountAgain);
+  })().finally(() => {
+    recount = null;
+  });
+  return recount;
 }
 
 // Initialize pendingCount on load
@@ -361,9 +486,7 @@ export async function enqueueOrSend<T = unknown>(opts: SendOptions): Promise<T |
     await outboxAdd(entry);
     await refreshCount();
     // Schedule a drain attempt soon in case connectivity returns
-    setTimeout(() => {
-      drain().catch(() => {});
-    }, BACKOFF_MS[1]);
+    drainSoon(IN_LINE_RETRY_MS[0]);
     return null;
   };
 
@@ -383,19 +506,20 @@ export async function enqueueOrSend<T = unknown>(opts: SendOptions): Promise<T |
   // long is queued. HTTP errors (4xx/5xx) still propagate so the caller sees
   // validation errors normally when online.
   try {
-    const res = await fetchWithTimeout(opts.url, {
+    return await fetchWithTimeout(opts.url, {
       method: opts.method,
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-    }, SAVE_TIMEOUT_MS);
-    if (res.status === 204) return undefined as T;
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.error || data.message || res.statusText);
-    }
-    return data as T;
+    }, SAVE_TIMEOUT_MS, async (res) => {
+      if (res.status === 204) return undefined as T;
+      const data = await readJson(res);
+      if (!res.ok) {
+        throw new HttpError(res.status, String(data.error || data.message || res.statusText));
+      }
+      return data as T;
+    });
   } catch (err) {
-    if (!isNetworkError(err)) {
+    if (err instanceof HttpError || !isNetworkError(err)) {
       // Real server error — bubble up, don't queue
       throw err;
     }
@@ -408,8 +532,11 @@ export async function enqueueOrSend<T = unknown>(opts: SendOptions): Promise<T |
 }
 
 /**
- * Try to send every queued mutation. Stops on the first one that still fails
- * (so we preserve order). Uses per-entry exponential backoff.
+ * Try to send every queued mutation, oldest first. An entry still in line
+ * that can't be sent yet stops the run, so later saves never land before it
+ * (a visit's "log reachout" must not land before its "new contact"). An entry
+ * put aside after failing is skipped while it waits, so it can't hold up the
+ * rest.
  */
 export async function drain(): Promise<void> {
   if (isDraining) {
@@ -417,49 +544,48 @@ export async function drain(): Promise<void> {
     drainRequested = true;
     return;
   }
+  // Not signed in yet: setOfflineTokenGetter starts a drain once we are.
+  if (!tokenGetter) return;
   isDraining = true;
   drainRequested = false;
   lastError = null;
   notify();
+  let sentThisRun = 0;
 
   try {
     const entries = await outboxAll();
     for (const entry of entries) {
-      const wait = BACKOFF_MS[Math.min(entry.attempts, BACKOFF_MS.length - 1)];
-      const elapsed = Date.now() - (entry.createdAt + wait * entry.attempts);
-      if (entry.attempts > 0 && elapsed < wait) {
-        // Not ready to retry yet
-        continue;
+      const putAside = Boolean(entry.lastError);
+      const waitLeft = retryWaitLeft(entry);
+      if (waitLeft > 0) {
+        if (putAside) continue;
+        drainSoon(waitLeft);
+        break;
       }
 
       const { token, failed } = await getTokenSafe();
-      if (failed) {
-        // Can't get a sign-in token yet; try again shortly.
-        setTimeout(() => {
-          drain().catch(() => {});
-        }, 15_000);
+      if (failed || !token) {
+        // No sign-in token. Expected with no service; if our server answers,
+        // say so, since nothing can be sent until the sign-in is confirmed.
+        // No timer here: the heartbeat (only while online and on screen) or
+        // coming back online tries again.
+        if (await probeReachability()) lastError = SIGN_IN_PROBLEM;
         break;
       }
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      };
 
       try {
-        const res = await fetchWithTimeout(entry.url, {
+        await fetchWithTimeout(entry.url, {
           method: entry.method,
           headers,
           body: entry.body !== undefined ? JSON.stringify(entry.body) : undefined,
-        }, DRAIN_TIMEOUT_MS);
-        if (!res.ok && res.status !== 204) {
-          // HTTP error — treat as fatal for this entry (likely auth or validation)
-          const txt = await res.text().catch(() => '');
-          throw new Error(`${res.status} ${txt || res.statusText}`);
-        }
-        await outboxDelete(entry.id);
-        syncedCount += 1;
-        await refreshCount();
+        }, DRAIN_TIMEOUT_MS, throwIfHttpError);
       } catch (err) {
-        if (isNetworkError(err)) {
-          // Still offline; stop draining for now. Bump the offline-probe
+        if (!(err instanceof HttpError) && isNetworkError(err) && !(await probeReachability())) {
+          // No service; stop draining for now. Bump the offline-probe
           // counter and reschedule so the next health probe uses the
           // offline backoff cadence (we just got first-hand evidence).
           isOnline = false;
@@ -468,40 +594,65 @@ export async function drain(): Promise<void> {
           scheduleNextProbe();
           break;
         }
-        // Server-side error — bump attempts; after several failures we leave
-        // the entry parked so the user can manually retry from the banner
-        const next: OutboxEntry = {
+
+        // Our server answers, but this entry failed: it replied with an error,
+        // or the request timed out or dropped. A server error puts the entry
+        // aside at once; a timeout or drop after a few tries.
+        const attempts = entry.attempts + 1;
+        const reason = err instanceof HttpError ? err.message : describeNoReply(err);
+        const putAsideNow = putAside || err instanceof HttpError || attempts >= STUCK_AFTER_ATTEMPTS;
+        const updated: OutboxEntry = {
           ...entry,
-          attempts: entry.attempts + 1,
-          lastError: err instanceof Error ? err.message : String(err),
+          attempts,
+          lastAttemptAt: Date.now(),
+          lastError: putAsideNow ? reason : undefined,
         };
-        await outboxUpdate(next);
-        lastError = next.lastError ?? null;
-        await refreshCount();
-        // Try the next entry — don't let one bad write block the rest
+        await outboxUpdate(updated);
+        // Not awaited: a count that lags here is only ever too high, which
+        // just sends a new save into the queue instead of straight out.
+        refreshCount().catch(() => {});
+        if (!putAsideNow) {
+          // Still in line: keep its place and try it again after the wait.
+          drainSoon(retryWaitMs(updated));
+          break;
+        }
+        lastError = reason;
         continue;
       }
+
+      await outboxDelete(entry.id);
+      sentThisRun += 1;
+      // Count down the pill without re-reading the whole outbox (photos and
+      // all) after every save; the recount after the run puts it right.
+      // waitingCount is left as is: too high only keeps new saves in line.
+      pendingCount = Math.max(0, pendingCount - 1);
+      notify();
     }
   } finally {
     isDraining = false;
+    // Pages reload their data when syncedCount changes, so change it once per
+    // run, not once per save: sending 87 saves used to reload each page 87 times.
+    if (sentThisRun > 0) {
+      syncedCount += 1;
+      refreshCount().catch(() => {});
+    }
     notify();
     if (drainRequested) {
       drainRequested = false;
-      setTimeout(() => {
-        drain().catch(() => {});
-      }, 0);
+      drainSoon(0);
     }
   }
 }
 
 /**
- * Force an immediate retry of every queued item (resets backoff).
+ * Try every queued item now, skipping the wait between tries. Entries put
+ * aside stay aside, so one that still fails doesn't hold up the rest again.
  */
 export async function retryAll(): Promise<void> {
   const entries = await outboxAll();
   for (const entry of entries) {
-    if (entry.attempts > 0) {
-      await outboxUpdate({ ...entry, attempts: 0, lastError: undefined });
+    if (entry.lastAttemptAt) {
+      await outboxUpdate({ ...entry, lastAttemptAt: undefined });
     }
   }
   await drain();

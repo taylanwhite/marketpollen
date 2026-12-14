@@ -23,6 +23,13 @@ export interface OutboxEntry {
   body?: unknown;
   createdAt: number;
   attempts: number;
+  /** When the last failed try was, for the wait before the next one. */
+  lastAttemptAt?: number;
+  /**
+   * Set when this save is put aside after failing, so the saves behind it can
+   * go on. It is still tried again now and then. Without it, the save is
+   * still in line and nothing behind it is sent first.
+   */
   lastError?: string;
   // Optional grouping key so the UI can describe what's pending
   label?: string;

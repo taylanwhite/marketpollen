@@ -1,5 +1,6 @@
 import { useState, MouseEvent } from 'react';
 import { useOffline } from '../contexts/OfflineContext';
+import type { OutboxEntry } from '../utils/idb';
 import {
   Box,
   Chip,
@@ -27,6 +28,21 @@ function describeEntry(method: string, url: string, label?: string): string {
   return `${method} ${path}`;
 }
 
+/** Time today, or date and time for an older save (they can wait days). */
+function describeWhen(ms: number): string {
+  const when = new Date(ms);
+  const time = when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (when.toDateString() === new Date().toDateString()) return time;
+  return `${when.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}
+
+function describeStatus(entry: OutboxEntry): string {
+  const saved = `saved ${describeWhen(entry.createdAt)}`;
+  if (entry.lastError) return `Not sent: ${entry.lastError} · tried ${entry.attempts}× · ${saved}`;
+  if (entry.attempts > 0) return `Tried ${entry.attempts}× · ${saved}`;
+  return `Waiting · ${saved}`;
+}
+
 /**
  * Always-visible online/offline status pill plus a "pending sync" badge.
  * Tap to see a list of queued operations and a manual retry.
@@ -44,9 +60,14 @@ export function OfflineIndicator() {
     await retry();
   };
 
-  // Three states:
+  // Saves put aside after failing: still on this phone, retried now and then.
+  const notSent = pending.filter((entry) => entry.lastError);
+  const allNotSent = pendingCount > 0 && notSent.length >= pendingCount;
+
+  // Four states:
   //  - Online + 0 pending → tiny green dot, optional (return null to hide)
   //  - Online + N pending → blue "Syncing N"
+  //  - Online + every pending one put aside → red "N not sent"
   //  - Offline → amber "Offline" (with N pending if any)
   let pill: React.ReactNode = null;
   if (!isOnline) {
@@ -62,6 +83,23 @@ export function OfflineIndicator() {
           fontWeight: 600,
           border: '1px solid rgba(245, 200, 66, 0.6)',
           '& .MuiChip-icon': { color: '#7a5a00' },
+          cursor: 'pointer',
+        }}
+      />
+    );
+  } else if (allNotSent) {
+    pill = (
+      <Chip
+        icon={<CloudOffIcon sx={{ fontSize: 16 }} />}
+        label={`${pendingCount} not sent`}
+        size="small"
+        onClick={handleOpen}
+        sx={{
+          bgcolor: 'rgba(211, 47, 47, 0.1)',
+          color: '#b71c1c',
+          fontWeight: 600,
+          border: '1px solid rgba(211, 47, 47, 0.4)',
+          '& .MuiChip-icon': { color: '#b71c1c' },
           cursor: 'pointer',
         }}
       />
@@ -116,13 +154,23 @@ export function OfflineIndicator() {
       >
         <Box sx={{ p: 2 }}>
           <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
-            {isOnline ? 'Syncing changes' : "You're offline"}
+            {!isOnline ? "You're offline" : allNotSent ? "Some changes didn't send" : 'Syncing changes'}
           </Typography>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-            {isOnline
-              ? "We're sending your saved work to the server. Nothing has been lost."
-              : "Your work is being saved on this device. It will sync automatically when you're back online."}
-          </Typography>
+          {/* With every change put aside nothing is sending; the warning below says what's going on. */}
+          {(!isOnline || !allNotSent) && (
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+              {!isOnline
+                ? "Your work is being saved on this device. It will sync automatically when you're back online."
+                : "We're sending your saved work to the server. Nothing has been lost."}
+            </Typography>
+          )}
+          {notSent.length > 0 && (
+            <Alert severity="warning" sx={{ mb: 1.5 }}>
+              {notSent.length === 1
+                ? "1 change didn't send. It's saved on this phone and we'll keep trying. Don't sign out until it's sent: signing out erases it."
+                : `${notSent.length} changes didn't send. They're saved on this phone and we'll keep trying. Don't sign out until they're sent: signing out erases them.`}
+            </Alert>
+          )}
 
           {lastError && (
             <Alert severity="warning" sx={{ mb: 1.5 }}>
@@ -132,29 +180,8 @@ export function OfflineIndicator() {
 
           {pending.length > 0 ? (
             <>
-              <Divider sx={{ my: 1 }} />
-              <List dense disablePadding>
-                {pending.slice(0, 8).map((entry) => (
-                  <ListItem key={entry.id} disableGutters>
-                    <ListItemText
-                      primary={describeEntry(entry.method, entry.url, entry.label)}
-                      secondary={
-                        entry.attempts > 0
-                          ? `Retried ${entry.attempts}× · queued ${new Date(entry.createdAt).toLocaleTimeString()}`
-                          : `Queued ${new Date(entry.createdAt).toLocaleTimeString()}`
-                      }
-                      primaryTypographyProps={{ variant: 'body2', sx: { fontWeight: 500 } }}
-                      secondaryTypographyProps={{ variant: 'caption' }}
-                    />
-                  </ListItem>
-                ))}
-                {pending.length > 8 && (
-                  <Typography variant="caption" color="text.secondary" sx={{ pl: 0 }}>
-                    + {pending.length - 8} more
-                  </Typography>
-                )}
-              </List>
-              <Box sx={{ mt: 1.5, display: 'flex', justifyContent: 'flex-end' }}>
+              {/* Above the list so it shows without scrolling on a phone. */}
+              <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <Button
                   size="small"
                   startIcon={<RefreshIcon fontSize="small" />}
@@ -164,6 +191,27 @@ export function OfflineIndicator() {
                   Retry now
                 </Button>
               </Box>
+              <Divider sx={{ my: 1 }} />
+              <List dense disablePadding>
+                {pending.slice(0, 8).map((entry) => (
+                  <ListItem key={entry.id} disableGutters>
+                    <ListItemText
+                      primary={describeEntry(entry.method, entry.url, entry.label)}
+                      secondary={describeStatus(entry)}
+                      primaryTypographyProps={{ variant: 'body2', sx: { fontWeight: 500 } }}
+                      secondaryTypographyProps={{
+                        variant: 'caption',
+                        sx: entry.lastError ? { color: 'error.main', overflowWrap: 'anywhere' } : undefined,
+                      }}
+                    />
+                  </ListItem>
+                ))}
+                {pending.length > 8 && (
+                  <Typography variant="caption" color="text.secondary" sx={{ pl: 0 }}>
+                    + {pending.length - 8} more
+                  </Typography>
+                )}
+              </List>
             </>
           ) : (
             <Typography variant="body2" color="text.secondary">
