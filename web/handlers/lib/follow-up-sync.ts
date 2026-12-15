@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from './db.js';
 
 /**
@@ -57,9 +58,9 @@ export async function markLatestVisitFollowedUp(contactId: string): Promise<bool
  * follow-ups on the Plan tab (due by tomorrow; later reminders stay) and
  * clear the suggested follow-up, the same as Done on the Plan tab.
  */
-export async function completeOpenFollowUps(contactId: string): Promise<number> {
+export async function completeOpenFollowUps(contactId: string, tx: Prisma.TransactionClient = prisma): Promise<number> {
   const dueBy = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  const done = await prisma.calendarEvent.updateMany({
+  const done = await tx.calendarEvent.updateMany({
     where: {
       contact_id: contactId,
       type: { in: FOLLOW_UP_EVENT_TYPES },
@@ -68,7 +69,7 @@ export async function completeOpenFollowUps(contactId: string): Promise<number> 
     },
     data: { status: 'completed', completed_at: new Date() },
   });
-  await prisma.contact.update({
+  await tx.contact.update({
     where: { id: contactId },
     data: {
       suggested_follow_up_date: null,

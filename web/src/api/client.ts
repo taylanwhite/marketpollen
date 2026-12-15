@@ -11,7 +11,7 @@
  * everything else (admin actions, RPC-style calls that need a response).
  */
 
-import { enqueueOrSend, cachedGet, setOfflineTokenGetter, pingNow, getTokenSafe } from '../utils/offlineQueue';
+import { enqueueOrSend, saveBatch, type SendOptions, cachedGet, setOfflineTokenGetter, pingNow, getTokenSafe } from '../utils/offlineQueue';
 
 export function setTokenGetter(getter: () => Promise<string | null>) {
   setOfflineTokenGetter(getter);
@@ -78,7 +78,17 @@ export interface QueueOptions {
   label?: string;
 }
 
+export interface VisitWrite {
+  method: 'POST' | 'PATCH';
+  path: string;
+  body: object;
+  label: string;
+}
+
 export const api = {
+  saveVisit: (writes: VisitWrite[], userId: string, draftKey?: string) =>
+    saveBatch(writes.map(({ path, ...write }): SendOptions => ({ ...write, url: resolveUrl(path) })), userId, draftKey),
+
   /** GET with offline cache fallback. Cached value is returned when offline. */
   get: <T = unknown>(path: string) => cachedGet<T>(resolveUrl(path)),
 
@@ -102,12 +112,6 @@ export const api = {
   queuePost: <T = unknown>(path: string, body: object, options: QueueOptions = {}) =>
     enqueueOrSend<T>({ method: 'POST', url: resolveUrl(path), body, label: options.label }),
 
-  /**
-   * Offline-safe PATCH. PATCH calls in this codebase send the full updated
-   * sub-resource (e.g. the entire reachouts array on a Contact), which makes
-   * them naturally idempotent: replaying the request always converges to the
-   * same server state.
-   */
   queuePatch: <T = unknown>(path: string, body: object, options: QueueOptions = {}) =>
     enqueueOrSend<T>({ method: 'PATCH', url: resolveUrl(path), body, label: options.label }),
 

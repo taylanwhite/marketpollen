@@ -225,20 +225,14 @@ export function EditContactModal({ contact, onClose, onSuccess }: EditContactMod
       const mouthsDiff = newMouths - originalMouths;
       const donationChanged = hadDonation !== editingIncludeDonation || originalMouths !== newMouths;
 
-      const updatedReachouts = contact.reachouts.map(r => {
-        if (r.id === reachoutId) {
-          const updated: Reachout = {
-            ...r,
-            note: editingReachoutNote,
-            donation: editingIncludeDonation && editingReachoutDonation ? editingReachoutDonation : undefined
-          };
-          return updated;
-        }
-        return r;
-      });
-
+      if (!originalReachout) throw new Error('Reload this contact to edit the visit.');
+      const visit: Reachout = {
+        ...originalReachout,
+        note: editingReachoutNote,
+        donation: editingIncludeDonation && editingReachoutDonation ? editingReachoutDonation : undefined,
+      };
       await api.queuePatch(`/contacts/${contact.id}`, {
-        reachouts: updatedReachouts
+        visitChange: { action: 'edit', before: originalReachout, visit },
       }, { label: 'Edit reachout' });
 
       // Trigger donation tracker refresh if donation was modified

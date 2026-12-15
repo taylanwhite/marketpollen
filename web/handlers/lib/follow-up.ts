@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from './db.js';
 
 export const MAX_FOLLOW_UP_DAYS = 730;
@@ -52,7 +53,11 @@ function nextFrom(lastVisit: Date | undefined, days: number): Date {
  * added by hand and other schedules stay put. Pass no ids to do them all.
  */
 export async function scheduleCadences(contactId: string, actingUid: string, cadenceIds?: string[]): Promise<void> {
-  const contact = await prisma.contact.findUnique({
+  await prisma.$transaction(tx => scheduleInTransaction(tx, contactId, actingUid, cadenceIds), { timeout: 15000 });
+}
+
+export async function scheduleInTransaction(tx: Prisma.TransactionClient, contactId: string, actingUid: string, cadenceIds?: string[]) {
+  const contact = await tx.contact.findUnique({
     where: { id: contactId },
     select: {
       id: true,
@@ -71,32 +76,30 @@ export async function scheduleCadences(contactId: string, actingUid: string, cad
 
   const lastVisit = contact.reachouts[0]?.date;
   const name = [contact.first_name, contact.last_name].filter(Boolean).join(' ') || contact.email || 'Contact';
-  await prisma.$transaction(targets.flatMap((cadence) => {
+  for (const cadence of targets) {
     const next = nextFrom(lastVisit, cadence.every_days);
-    return [
-      prisma.followUpCadence.update({ where: { id: cadence.id }, data: { next_date: next } }),
-      prisma.calendarEvent.updateMany({
-        where: { follow_up_cadence_id: cadence.id, status: 'scheduled' },
-        data: { status: 'cancelled', cancelled_at: new Date() },
-      }),
-      prisma.calendarEvent.create({
-        data: {
-          store_id: contact.store_id,
-          title: `Follow-up: ${name}`,
-          description: cadenceText(cadence),
-          date: next,
-          type: 'followup',
-          contact_id: contact.id,
-          business_id: contact.business_id,
-          priority: 'medium',
-          status: 'scheduled',
-          created_by: cadence.assignee || actingUid,
-          follow_up_cadence_id: cadence.id,
-        },
-      }),
-    ];
-  }));
-  await syncContactFollowUp(contactId);
+    await tx.followUpCadence.update({ where: { id: cadence.id }, data: { next_date: next } });
+    await tx.calendarEvent.updateMany({
+      where: { follow_up_cadence_id: cadence.id, status: 'scheduled' },
+      data: { status: 'cancelled', cancelled_at: new Date() },
+    });
+    await tx.calendarEvent.create({
+      data: {
+        store_id: contact.store_id,
+        title: `Follow-up: ${name}`,
+        description: cadenceText(cadence),
+        date: next,
+        type: 'followup',
+        contact_id: contact.id,
+        business_id: contact.business_id,
+        priority: 'medium',
+        status: 'scheduled',
+        created_by: cadence.assignee || actingUid,
+        follow_up_cadence_id: cadence.id,
+      },
+    });
+  }
+  await syncContactFollowUp(contactId, [], tx);
 }
 
 /**
@@ -104,15 +107,15 @@ export async function scheduleCadences(contactId: string, actingUid: string, cad
  * dashboard and contact lists show. When the last schedule goes away, a
  * date that came from a schedule is cleared; one set some other way stays.
  */
-export async function syncContactFollowUp(contactId: string, removedTexts: string[] = []): Promise<void> {
-  const contact = await prisma.contact.findUnique({
+export async function syncContactFollowUp(contactId: string, removedTexts: string[] = [], tx: Prisma.TransactionClient = prisma): Promise<void> {
+  const contact = await tx.contact.findUnique({
     where: { id: contactId },
     select: { suggested_follow_up_note: true, follow_up_cadences: { where: { next_date: { not: null } }, orderBy: { next_date: 'asc' }, take: 1 } },
   });
   if (!contact) return;
   const soonest = contact.follow_up_cadences[0];
   if (soonest) {
-    await prisma.contact.update({
+    await tx.contact.update({
       where: { id: contactId },
       data: { suggested_follow_up_date: soonest.next_date, suggested_follow_up_note: cadenceText(soonest) },
     });
@@ -120,7 +123,7 @@ export async function syncContactFollowUp(contactId: string, removedTexts: strin
   }
   const note = contact.suggested_follow_up_note || '';
   if (removedTexts.includes(note) || note.startsWith('Scheduled follow-up (')) {
-    await prisma.contact.update({
+    await tx.contact.update({
       where: { id: contactId },
       data: { suggested_follow_up_date: null, suggested_follow_up_note: null },
     });

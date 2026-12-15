@@ -52,11 +52,9 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
       if (reloadWaiting && document.hidden && !hasUnsavedVisit()) reloadNow();
     });
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hasUnsavedVisit()) {
-        reloadWaiting = true;
-        return;
-      }
-      reloadNow();
+      // Never refresh a visible screen during a deployment.
+      reloadWaiting = true;
+      if (document.hidden && !hasUnsavedVisit()) reloadNow();
     });
   });
 }

@@ -1,4 +1,6 @@
 import { useState, MouseEvent } from 'react';
+import { useAuth } from '../contexts/AuthContext';
+import { hasUnsavedVisit } from '../utils/visitDraft';
 import { useOffline } from '../contexts/OfflineContext';
 import type { OutboxEntry } from '../utils/idb';
 import {
@@ -38,6 +40,7 @@ function describeWhen(ms: number): string {
 
 function describeStatus(entry: OutboxEntry): string {
   const saved = `saved ${describeWhen(entry.createdAt)}`;
+  if (entry.manualRetry) return `Needs review: ${entry.lastError} · ${saved}`;
   if (entry.lastError) return `Not sent: ${entry.lastError} · tried ${entry.attempts}× · ${saved}`;
   if (entry.attempts > 0) return `Tried ${entry.attempts}× · ${saved}`;
   return `Waiting · ${saved}`;
@@ -48,7 +51,13 @@ function describeStatus(entry: OutboxEntry): string {
  * Tap to see a list of queued operations and a manual retry.
  */
 export function OfflineIndicator() {
-  const { isOnline, pendingCount, lastError, retry, pending } = useOffline();
+  const { userId } = useAuth();
+  const { isOnline, pendingCount, lastError, retry, pending: all, signInProblem } = useOffline();
+  const pending = all.filter(e => e.userId === userId && !!userId);
+  const other = all.filter(e => e.userId && e.userId !== userId).length;
+  const unknown = all.filter(e => !e.userId).length;
+  const needsLogin = signInProblem && pending.length > 0;
+  const [retrying, setRetrying] = useState(false);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
 
   const open = Boolean(anchor);
@@ -57,17 +66,22 @@ export function OfflineIndicator() {
   const handleClose = () => setAnchor(null);
 
   const handleRetry = async () => {
-    await retry();
+    setRetrying(true);
+    try {
+      await retry();
+    } finally {
+      setRetrying(false);
+    }
   };
 
   // Saves put aside after failing: still on this phone, retried now and then.
   const notSent = pending.filter((entry) => entry.lastError);
-  const allNotSent = pendingCount > 0 && notSent.length >= pendingCount;
+  const needsAttention = pendingCount > 0 && (needsLogin || notSent.length > 0 || other > 0 || unknown > 0);
 
   // Four states:
   //  - Online + 0 pending → tiny green dot, optional (return null to hide)
   //  - Online + N pending → blue "Syncing N"
-  //  - Online + every pending one put aside → red "N not sent"
+  //  - Online + some changes need attention → red "N not sent"
   //  - Offline → amber "Offline" (with N pending if any)
   let pill: React.ReactNode = null;
   if (!isOnline) {
@@ -87,11 +101,11 @@ export function OfflineIndicator() {
         }}
       />
     );
-  } else if (allNotSent) {
+  } else if (needsAttention) {
     pill = (
       <Chip
         icon={<CloudOffIcon sx={{ fontSize: 16 }} />}
-        label={`${pendingCount} not sent`}
+        label={needsLogin ? 'Sign in' : `${pendingCount} not sent`}
         size="small"
         onClick={handleOpen}
         sx={{
@@ -148,52 +162,55 @@ export function OfflineIndicator() {
         transformOrigin={{ vertical: 'top', horizontal: 'right' }}
         slotProps={{
           paper: {
-            sx: { mt: 1, minWidth: 280, maxWidth: 360, borderRadius: 2 },
+            sx: { width: 'min(360px, calc(100vw - 32px))', borderRadius: 2, overflowWrap: 'anywhere' },
           },
         }}
       >
         <Box sx={{ p: 2 }}>
           <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
-            {!isOnline ? "You're offline" : allNotSent ? "Some changes didn't send" : 'Syncing changes'}
+            {!isOnline ? "You're offline" : needsLogin ? 'Sync paused' : needsAttention ? 'Unsent changes' : 'Syncing changes'}
           </Typography>
-          {/* With every change put aside nothing is sending; the warning below says what's going on. */}
-          {(!isOnline || !allNotSent) && (
+          {needsLogin && isOnline && (
+            <Alert severity="warning" sx={{ mb: 1.5 }}>
+              We couldn’t confirm your sign-in. Finish any open form, then reload and sign in with the same account.
+              <Button variant="outlined" color="inherit" sx={{ mt: 1, display: 'block' }}
+                disabled={hasUnsavedVisit()} onClick={() => window.location.reload()}>
+                Reload
+              </Button>
+            </Alert>
+          )}
+          {other > 0 && (
+            <Alert severity="info" sx={{ mb: 1.5 }}>
+              {other} {other === 1 ? 'change belongs' : 'changes belong'} to another account. Return to the original account on this device to sync.
+            </Alert>
+          )}
+          {unknown > 0 && (
+            <Alert severity="warning" sx={{ mb: 1.5 }}>
+              We can’t confirm who saved {unknown} older {unknown === 1 ? 'change' : 'changes'}. Contact support before re-entering anything.
+            </Alert>
+          )}
+          {pending.length > 0 && (
             <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-              {!isOnline
-                ? "Your work is being saved on this device. It will sync automatically when you're back online."
-                : "We're sending your saved work to the server. Nothing has been lost."}
+              {!isOnline ? 'Your changes will sync when service returns.'
+                : notSent.length ? 'Check the messages below. Related changes wait until the earlier save succeeds.'
+                : 'Changes are saved on this device until the server confirms them.'}
             </Typography>
           )}
-          {notSent.length > 0 && (
-            <Alert severity="warning" sx={{ mb: 1.5 }}>
-              {notSent.length === 1
-                ? "1 change didn't send. It's saved on this phone and we'll keep trying. Don't sign out until it's sent: signing out erases it."
-                : `${notSent.length} changes didn't send. They're saved on this phone and we'll keep trying. Don't sign out until they're sent: signing out erases them.`}
-            </Alert>
+          {lastError && !needsLogin && !notSent.length && (
+            <Alert severity="warning" sx={{ mb: 1.5 }}>{lastError}</Alert>
           )}
-
-          {lastError && (
-            <Alert severity="warning" sx={{ mb: 1.5 }}>
-              Last attempt: {lastError}
-            </Alert>
-          )}
-
-          {pending.length > 0 ? (
+          {pending.length > 0 && (
             <>
-              {/* Above the list so it shows without scrolling on a phone. */}
               <Box sx={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <Button
-                  size="small"
-                  startIcon={<RefreshIcon fontSize="small" />}
-                  onClick={handleRetry}
-                  disabled={!isOnline}
-                >
-                  Retry now
+                <Button variant="outlined" color="inherit" sx={{ minHeight: 44 }}
+                  startIcon={<RefreshIcon fontSize="small" />} onClick={handleRetry}
+                  disabled={!isOnline || retrying}>
+                  {retrying ? 'Retrying…' : 'Retry now'}
                 </Button>
               </Box>
               <Divider sx={{ my: 1 }} />
-              <List dense disablePadding>
-                {pending.slice(0, 8).map((entry) => (
+              <List dense disablePadding sx={{ maxHeight: '38dvh', overflowY: 'auto' }}>
+                {[...notSent, ...pending.filter(e => !e.lastError)].map((entry) => (
                   <ListItem key={entry.id} disableGutters>
                     <ListItemText
                       primary={describeEntry(entry.method, entry.url, entry.label)}
@@ -201,22 +218,13 @@ export function OfflineIndicator() {
                       primaryTypographyProps={{ variant: 'body2', sx: { fontWeight: 500 } }}
                       secondaryTypographyProps={{
                         variant: 'caption',
-                        sx: entry.lastError ? { color: 'error.main', overflowWrap: 'anywhere' } : undefined,
+                        sx: entry.lastError ? { color: '#a52222', overflowWrap: 'anywhere' } : undefined,
                       }}
                     />
                   </ListItem>
                 ))}
-                {pending.length > 8 && (
-                  <Typography variant="caption" color="text.secondary" sx={{ pl: 0 }}>
-                    + {pending.length - 8} more
-                  </Typography>
-                )}
               </List>
             </>
-          ) : (
-            <Typography variant="body2" color="text.secondary">
-              Nothing pending.
-            </Typography>
           )}
         </Box>
       </Popover>

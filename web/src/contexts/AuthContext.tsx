@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { useUser, useAuth as useClerkAuth } from '@clerk/react';
 import { api, setTokenGetter } from '../api/client';
+import { setOfflineUser } from '../utils/offlineQueue';
 import type { StorePermission } from '../types';
 
 interface UserData {
@@ -32,6 +33,8 @@ type MeResponse = {
   user: { uid: string; email: string; displayName?: string; createdAt: string; isGlobalAdmin: boolean; termsAccepted?: boolean } | null;
   storePermissions: { storeId: string; canEdit: boolean }[];
   termsVersion?: string;
+  stores?: { id: string }[];
+  organizations?: { isAdmin: boolean; stores: { id: string }[] }[];
 };
 
 const localAcceptanceKey = (uid: string) => `mp_terms_accepted_${uid}`;
@@ -67,6 +70,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setTokenGetter(() => getToken());
   }, [getToken]);
 
+  // Saves waiting on this phone are only sent by the account that made them.
+  useEffect(() => {
+    setOfflineUser(isSignedIn && userId ? userId : null);
+    return () => setOfflineUser(null);
+  }, [isSignedIn, userId]);
+
   useEffect(() => {
     if (isSignedIn === undefined) {
       // Clerk hasn't loaded yet — stay in loading state
@@ -80,9 +89,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    let cancelled = false;
     setLoading(true);
+    setUserData(null);
     setMeResponse(null);
-    loadUserData();
+    loadUserData(() => cancelled);
+    return () => { cancelled = true; };
   }, [isSignedIn, userId]);
 
   function applyTerms(me: MeResponse) {
@@ -102,48 +114,42 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setTermsAccepted(result.termsAccepted);
   }
 
-  async function loadUserData() {
+  async function loadUserData(cancelled: () => boolean) {
     try {
-      const me = await api.get<MeResponse>('/me');
-      applyTerms(me);
-      setMeResponse(me);
-
-      if (me.user) {
-        setUserData({
-          uid: me.user.uid,
-          email: me.user.email,
-          displayName: me.user.displayName,
-          createdAt: new Date(me.user.createdAt),
-          isGlobalAdmin: me.user.isGlobalAdmin,
-          storePermissions: me.storePermissions || [],
-        });
-      } else {
+      let me = await api.get<MeResponse>('/me');
+      if (cancelled()) return;
+      if (!me.user) {
         await api.post('/users/sync', {
           email: user?.primaryEmailAddress?.emailAddress || '',
           displayName: user?.fullName || undefined,
         });
-        const me2 = await api.get<MeResponse>('/me');
-        applyTerms(me2);
-        setMeResponse(me2);
-        if (me2.user) {
-          setUserData({
-            uid: me2.user.uid,
-            email: me2.user.email,
-            displayName: me2.user.displayName,
-            createdAt: new Date(me2.user.createdAt),
-            isGlobalAdmin: me2.user.isGlobalAdmin,
-            storePermissions: me2.storePermissions || [],
-          });
-        } else {
-          setUserData(null);
-        }
+        if (cancelled()) return;
+        me = await api.get<MeResponse>('/me');
       }
+      if (cancelled()) return;
+      if (!me.user || me.user.uid !== userId) throw new Error('Could not confirm the signed-in account');
+      // Clerk can be signed in while this account has no MarketPollen
+      // access. Never walk the whole queue under an unconfirmed account.
+      const access = me.user.isGlobalAdmin || !!me.storePermissions?.length || !!me.stores?.length
+        || !!me.organizations?.some(org => org.isAdmin && org.stores.length > 0);
+      setOfflineUser(me.user.uid, access);
+      applyTerms(me);
+      setMeResponse(me);
+      setUserData({
+        uid: me.user.uid,
+        email: me.user.email,
+        displayName: me.user.displayName,
+        createdAt: new Date(me.user.createdAt),
+        isGlobalAdmin: me.user.isGlobalAdmin,
+        storePermissions: me.storePermissions || [],
+      });
     } catch (err) {
+      if (cancelled()) return;
       console.error('Error loading user from API:', err);
       setUserData(null);
       setMeResponse(null);
     } finally {
-      setLoading(false);
+      if (!cancelled()) setLoading(false);
     }
   }
 
@@ -151,7 +157,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     userId: userId ?? null,
     userEmail: user?.primaryEmailAddress?.emailAddress ?? null,
     userData,
-    loading: loading || isSignedIn === undefined,
+    loading: loading || isSignedIn === undefined || (!!userData && userData.uid !== userId),
     isSignedIn: !!isSignedIn,
     termsAccepted,
     acceptTerms,

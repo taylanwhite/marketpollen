@@ -1,3 +1,4 @@
+import { identifyLegacySaves } from './outboxPolicy';
 /**
  * Thin IndexedDB wrapper. No external dependencies.
  *
@@ -6,8 +7,7 @@
  *  - "cache":  cached GET responses for offline reads
  *  - "drafts": forms being filled in, so a page reload doesn't lose them
  *
- * The whole database is deleted at sign-out (clearLocalData.ts), so nothing
- * here carries over to the next person on a shared phone.
+ * Outbox entries and drafts survive sign-out and are scoped by account.
  */
 
 const DB_NAME = 'marketpollen';
@@ -33,6 +33,10 @@ export interface OutboxEntry {
   lastError?: string;
   // Optional grouping key so the UI can describe what's pending
   label?: string;
+  /** Only this account may submit the change. */
+  userId?: string;
+  order?: number;
+  manualRetry?: boolean;
 }
 
 export interface CacheEntry {
@@ -89,25 +93,63 @@ function reqAsync<T>(req: IDBRequest<T>): Promise<T> {
 
 // ---------------- Outbox ----------------
 
-export async function outboxAdd(entry: OutboxEntry): Promise<void> {
-  const store = await tx(OUTBOX_STORE, 'readwrite');
-  await reqAsync(store.put(entry));
+// Request success can precede transaction failure (for example disk full).
+function committed(transaction: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error ?? new Error('Could not save on this device'));
+  });
+}
+
+// Serialize allocation and insertion in the same IndexedDB transaction. Even
+// two tabs saving in the same millisecond get a deterministic order.
+export async function outboxAddBatch(entries: OutboxEntry[], draftKey?: string): Promise<void> {
+  const db = await openDb();
+  const transaction = db.transaction([OUTBOX_STORE, DRAFTS_STORE], 'readwrite');
+  const meta = transaction.objectStore(DRAFTS_STORE);
+  const rows = transaction.objectStore(OUTBOX_STORE);
+  const seq = meta.get('outbox-sequence');
+  seq.onsuccess = () => {
+    let order = Number(seq.result ?? 0);
+    for (const entry of entries) rows.add({ ...entry, order: ++order });
+    meta.put(order, 'outbox-sequence');
+    if (draftKey) meta.delete(draftKey);
+  };
+  await committed(transaction);
+}
+
+function compareEntries(a: OutboxEntry, b: OutboxEntry) {
+  if (a.order || b.order) return (a.order ?? 0) - (b.order ?? 0);
+  return a.createdAt - b.createdAt;
 }
 
 export async function outboxAll(): Promise<OutboxEntry[]> {
   const store = await tx(OUTBOX_STORE, 'readonly');
-  const all = await reqAsync(store.getAll());
-  return (all as OutboxEntry[]).sort((a, b) => a.createdAt - b.createdAt);
+  return (await reqAsync(store.getAll()) as OutboxEntry[]).sort(compareEntries);
+}
+
+// Persist all inferred owners before sending any parent, while its linked
+// requests are still available. Unknown rows remain intact for review.
+export async function migrateOutboxOwners(): Promise<void> {
+  const store = await tx(OUTBOX_STORE, 'readwrite');
+  const req = store.getAll();
+  req.onsuccess = () => {
+    for (const entry of identifyLegacySaves(req.result)) store.put(entry);
+  };
+  await committed(store.transaction);
 }
 
 export async function outboxDelete(id: string): Promise<void> {
   const store = await tx(OUTBOX_STORE, 'readwrite');
-  await reqAsync(store.delete(id));
+  store.delete(id);
+  await committed(store.transaction);
 }
 
 export async function outboxUpdate(entry: OutboxEntry): Promise<void> {
   const store = await tx(OUTBOX_STORE, 'readwrite');
-  await reqAsync(store.put(entry));
+  const req = store.openCursor(entry.id);
+  req.onsuccess = () => req.result?.update(entry);
+  await committed(store.transaction);
 }
 
 export async function outboxCount(): Promise<number> {
@@ -166,4 +208,22 @@ export function genId(): string {
     return crypto.randomUUID();
   }
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Fallback for browsers without Web Locks. Check and acquire inside one
+// read/write transaction. An expired lease from a crashed tab is reclaimable.
+export async function syncLease(owner: string, action: 'take' | 'renew' | 'release'): Promise<boolean> {
+  const store = await tx(DRAFTS_STORE, 'readwrite');
+  const key = 'outbox-lease';
+  const request = store.get(key);
+  let granted = false;
+  request.onsuccess = () => {
+    const held = request.result;
+    if (action === 'take' ? held?.until > Date.now() : held?.owner !== owner) return;
+    if (action === 'release') store.delete(key);
+    else store.put({ owner, until: Date.now() + 90_000 }, key);
+    granted = true;
+  };
+  await committed(store.transaction);
+  return granted;
 }

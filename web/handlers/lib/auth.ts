@@ -24,7 +24,11 @@ async function verifyClerkToken(bearerToken: string | undefined): Promise<string
 
 export async function getAuthUid(req: VercelRequest): Promise<string | null> {
   const authHeader = req.headers.authorization;
-  return verifyClerkToken(authHeader);
+  const uid = await verifyClerkToken(authHeader);
+  // A session can switch while the client is waiting for a token. The
+  // expected owner can only restrict an already verified identity.
+  const owner = req.headers['x-outbox-owner'];
+  return owner && owner !== uid ? null : uid;
 }
 
 export async function requireAuth(req: VercelRequest): Promise<string> {

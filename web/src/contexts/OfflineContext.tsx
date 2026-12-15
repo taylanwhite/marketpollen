@@ -1,14 +1,16 @@
-import { createContext, useContext, useEffect, useRef, useState, ReactNode, useCallback } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, ReactNode } from 'react';
 import {
   subscribe,
   getPendingCount,
+  getPending,
   getIsOnline,
   getLastError,
   getSyncedCount,
+  getSignInProblem,
   drain,
   retryAll,
 } from '../utils/offlineQueue';
-import { outboxAll, OutboxEntry } from '../utils/idb';
+import type { OutboxEntry } from '../utils/idb';
 
 interface OfflineContextValue {
   isOnline: boolean;
@@ -20,13 +22,14 @@ interface OfflineContextValue {
    * visible the moment the queue catches up.
    */
   syncedCount: number;
+  /** Our server answers but the sign-in can't be confirmed: nothing can send until they sign in again. */
+  signInProblem: boolean;
   /** Force an immediate sync attempt (resets backoff). */
   retry: () => Promise<void>;
   /** Trigger a drain at next available opportunity. */
   sync: () => Promise<void>;
-  /** Full snapshot of the pending mutations (for a detailed view). */
+  /** Labels and status only. Never load photos into React state. */
   pending: OutboxEntry[];
-  refreshPending: () => Promise<void>;
 }
 
 const OfflineContext = createContext<OfflineContextValue | undefined>(undefined);
@@ -46,58 +49,33 @@ export function OfflineProvider({ children }: OfflineProviderProps) {
   const [pendingCount, setPendingCount] = useState<number>(getPendingCount());
   const [lastError, setLastError] = useState<string | null>(getLastError());
   const [syncedCount, setSyncedCount] = useState<number>(getSyncedCount());
-  const [pending, setPending] = useState<OutboxEntry[]>([]);
-
-  // Every queue change calls this (once per save while a backlog sends), and
-  // reading the outbox loads every queued body, photos included. So reads
-  // never overlap, and calls made during one get a single read half a second
-  // after it: at most two reads a second however fast saves go out.
-  const reading = useRef<Promise<void> | null>(null);
-  const readAgain = useRef(false);
-  const refreshPending = useCallback((): Promise<void> => {
-    if (reading.current) {
-      readAgain.current = true;
-      return reading.current;
-    }
-    reading.current = (async () => {
-      for (;;) {
-        readAgain.current = false;
-        try {
-          setPending(await outboxAll());
-        } catch (err) {
-          console.warn('Failed to load outbox snapshot', err);
-        }
-        if (!readAgain.current) break;
-        await new Promise((resolve) => setTimeout(resolve, 500));
-      }
-    })().finally(() => {
-      reading.current = null;
-    });
-    return reading.current;
-  }, []);
+  const [signInProblem, setSignInProblem] = useState<boolean>(getSignInProblem());
+  const [pending, setPending] = useState(getPending);
 
   useEffect(() => {
-    const unsub = subscribe(() => {
+    const update = () => {
       setIsOnline(getIsOnline());
       setPendingCount(getPendingCount());
       setLastError(getLastError());
       setSyncedCount(getSyncedCount());
-      refreshPending().catch(() => {});
-    });
-    refreshPending().catch(() => {});
+      setSignInProblem(getSignInProblem());
+      setPending(getPending());
+    };
+    const unsub = subscribe(update);
+    update();
     return unsub;
-  }, [refreshPending]);
+  }, []);
 
-  const value: OfflineContextValue = {
+  const value: OfflineContextValue = useMemo(() => ({
     isOnline,
     pendingCount,
     lastError,
     syncedCount,
+    signInProblem,
     retry: retryAll,
     sync: drain,
     pending,
-    refreshPending,
-  };
+  }), [isOnline, pendingCount, lastError, syncedCount, signInProblem, pending]);
 
   return <OfflineContext.Provider value={value}>{children}</OfflineContext.Provider>;
 }

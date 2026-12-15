@@ -132,7 +132,7 @@ self.addEventListener('fetch', (event) => {
     // Reachability probe: NEVER cache or fallback. The whole point of this
     // endpoint is to prove the network actually round-trips; serving a stale
     // cached 200 when offline would lie to the client and defeat the probe.
-    if (url.pathname === '/api/health') return;
+    if (url.pathname === '/api/health' || request.cache === 'no-store') return;
 
     if (request.method === 'GET') {
       event.respondWith(networkFirstApi(request));

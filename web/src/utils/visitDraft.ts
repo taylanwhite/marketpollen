@@ -7,8 +7,8 @@
  * updates itself after a deploy, the app gets swiped closed), and a reload
  * with no service is the worst time to start over.
  *
- * Drafts live in IndexedDB, one per person and store, and are deleted with
- * everything else at sign-out.
+ * Drafts live in IndexedDB, one per person and store, so another account
+ * never restores them.
  */
 
 import { draftGet, draftPut, draftDelete } from './idb';

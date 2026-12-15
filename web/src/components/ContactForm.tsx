@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef, type ChangeEvent } from 'react';
-import { api } from '../api/client';
+import { api, type VisitWrite } from '../api/client';
 import { useAuth } from '../contexts/AuthContext';
 import { usePermissions } from '../contexts/PermissionContext';
 import { useVoiceInput } from '../hooks/useVoiceInput';
@@ -380,7 +380,9 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
     };
     latestDraftRef.current = { key: draftKey, draft, hasContent: hasDraftContent };
     setHasUnsavedVisit(hasDraftContent);
-    const timer = setTimeout(() => writeVisitDraft(draftKey, draft, hasDraftContent), 400);
+    const timer = setTimeout(() => {
+      if (latestDraftRef.current?.draft === draft) writeVisitDraft(draftKey, draft, hasDraftContent);
+    }, 400);
     return () => clearTimeout(timer);
   }, [
     draftKey, draftLoadedFor, hasDraftContent, rawNotes, hasExtracted, form, profile, includeDonation,
@@ -882,7 +884,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
       const newContactId = crypto.randomUUID();
       const reachoutLogEventId = crypto.randomUUID();
       const initialReachout: Reachout = {
-        id: `reach-${Date.now()}`,
+        id: crypto.randomUUID(),
         date: now,
         note: form.reachoutNote || rawNotes || 'Initial contact',
         rawNotes: rawNotes || null,
@@ -937,16 +939,9 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         }
       }
 
-      // Set when any step had no service and was stored on the phone to send later.
-      let savedOffline = false;
-      const noteQueued = (result: unknown) => {
-        if (result === null) savedOffline = true;
-      };
-
-      // Step 2 — create the contact. Pass a client-generated UUID so the
-      // POST is idempotent on retry and the rest of the chain can run
-      // immediately (even offline) referencing this id.
-      noteQueued(await api.queuePost(`/contacts?storeId=${storeId}`, {
+      // Persist the whole chain before sending even the first request.
+      const writes: VisitWrite[] = [];
+      writes.push({ method: 'POST', path: `/contacts?storeId=${storeId}`, body: {
         id: newContactId,
         businessId: businessIdForSave,
         firstName: firstName || null,
@@ -957,34 +952,33 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         status: 'new',
         businessIds: businessIdsForSave,
         ...contactProfilePayload(profile),
-      }, { label: `New contact · ${contactName}` }));
+      }, label: `New contact · ${contactName}` });
 
       if (pendingBusinessCardFile) {
-        noteQueued(await api.queuePost(`/contacts/${newContactId}/files`, {
+        writes.push({ method: 'POST', path: `/contacts/${newContactId}/files`, body: {
           id: pendingBusinessCardFile.id,
           name: pendingBusinessCardFile.name,
           dataUrl: pendingBusinessCardFile.dataUrl,
           mimeType: pendingBusinessCardFile.mimeType,
           size: pendingBusinessCardFile.size,
-        }, { label: `Attach file · ${pendingBusinessCardFile.name}` }));
+        }, label: `Attach file · ${pendingBusinessCardFile.name}` });
       }
 
-      // Step 3 — attach the initial reachout + follow-up suggestion. PATCH
-      // bodies send the full reachouts array, which makes them idempotent.
-      noteQueued(await api.queuePatch(`/contacts/${newContactId}`, {
+      // Attach the initial visit and its follow-up suggestion.
+      writes.push({ method: 'PATCH', path: `/contacts/${newContactId}`, body: {
         suggestedFollowUpDate: suggestedFollowUpDate ? suggestedFollowUpDate.toISOString() : null,
         suggestedFollowUpMethod: suggestedFollowUpMethod || null,
         suggestedFollowUpNote: suggestedFollowUpNote || null,
         suggestedFollowUpPriority: suggestedFollowUpPriority || null,
         lastReachoutDate: now.toISOString(),
-        reachouts: [initialReachout],
-      }, { label: `Log visit · ${contactName}` }));
+        visitChange: { action: 'add', visit: initialReachout },
+      }, label: `Log visit · ${contactName}` });
 
       // Step 4 — log the reachout on the calendar so it appears in history
       if (form.reachoutNote || rawNotes) {
         const normalizedNow = new Date(now);
         normalizedNow.setHours(0, 0, 0, 0);
-        noteQueued(await api.queuePost(`/calendar-events?storeId=${storeId}`, {
+        writes.push({ method: 'POST', path: `/calendar-events?storeId=${storeId}`, body: {
           id: reachoutLogEventId,
           title: `Reachout: ${firstName || lastName || 'New Contact'}`,
           description: form.reachoutNote || rawNotes || null,
@@ -995,7 +989,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
           priority: 'medium',
           status: 'completed',
           createdBy: userId,
-        }, { label: `Reachout log · ${contactName}` }));
+        }, label: `Reachout log · ${contactName}` });
       }
 
       // Step 5 — schedule the follow-up event. Creating this event is what
@@ -1004,7 +998,7 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
         const followUpEventId = crypto.randomUUID();
         const normalizedDate = new Date(suggestedFollowUpDate);
         normalizedDate.setHours(0, 0, 0, 0);
-        noteQueued(await api.queuePost(`/calendar-events?storeId=${storeId}`, {
+        writes.push({ method: 'POST', path: `/calendar-events?storeId=${storeId}`, body: {
           id: followUpEventId,
           title: `Follow-up: ${contactName}`,
           description: suggestedFollowUpNote || `Follow up with ${contactName}`,
@@ -1015,11 +1009,24 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
           priority: suggestedFollowUpPriority || 'medium',
           status: 'scheduled',
           createdBy: userId,
-        }, { label: `Schedule follow-up · ${contactName}` }));
+        }, label: `Schedule follow-up · ${contactName}` });
+      }
+
+      // The same transaction replaces this draft with its queued writes.
+      // A visibility change or unmount must not restore the submitted form.
+      const submitted = latestDraftRef.current;
+      latestDraftRef.current = null;
+      let savedOffline: boolean;
+      try {
+        savedOffline = (await api.saveVisit(writes, userId, draftKey ?? undefined)) === null;
+      } catch (err) {
+        latestDraftRef.current = submitted;
+        if (submitted) writeVisitDraft(submitted.key, submitted.draft, submitted.hasContent);
+        throw err;
       }
 
       // Donation tracker animation (only when mouths were actually given)
-      if (includeDonation && totalMouths > 0) {
+      if (!savedOffline && includeDonation && totalMouths > 0) {
         setLastDonationMouths(totalMouths);
         triggerRefresh();
       }
@@ -1029,11 +1036,11 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
       // Tailor the success toast to what actually happened
       const parts: string[] = [];
       if (savedOffline) {
-        parts.push('Saved offline');
+        parts.push('Saved on this device · pending sync');
       } else {
         parts.push('Saved');
       }
-      if (includeDonation && totalMouths > 0) {
+      if (!savedOffline && includeDonation && totalMouths > 0) {
         parts.push(`${totalMouths} bites logged`);
       }
       parts.push(
@@ -1041,10 +1048,10 @@ export function ContactForm({ onSuccess, defaultBusinessId }: ContactFormProps) 
           ? 'no follow-up'
           : `follow-up ${parseFollowUpDate(form.followUpDate).toLocaleDateString()}`
       );
+      handleClear();
       setSuccessMessage(parts.join(' · '));
       setSuccess(true);
       haptics.success();
-      handleClear();
       onSuccess?.();
       setTimeout(() => setSuccess(false), 4000);
     } catch (err) {

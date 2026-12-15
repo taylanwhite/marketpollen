@@ -17,6 +17,20 @@ export function TermsGate({ children }: { children: ReactNode }) {
   const location = useLocation();
 
   const isOpenPath = OPEN_PATHS.some((p) => location.pathname === p || location.pathname.startsWith(`${p}/`));
+  if (!loading && isSignedIn && !userData && !isOpenPath) {
+    return (
+      <Box sx={{ maxWidth: 440, mx: 'auto', p: 2, mt: 6 }}>
+        <Alert severity="warning">
+          We couldn’t load your account. Check your connection and try again on this device.
+          <Box sx={{ mt: 2 }}>
+            <Button color="inherit" variant="outlined" sx={{ minHeight: 44 }} onClick={() => window.location.reload()}>
+              Retry
+            </Button>
+          </Box>
+        </Alert>
+      </Box>
+    );
+  }
   if (loading || !isSignedIn || !userData || termsAccepted || isOpenPath) {
     return <>{children}</>;
   }

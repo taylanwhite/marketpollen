@@ -938,7 +938,7 @@ export function Dashboard() {
 
     try {
       const reachout: Reachout = {
-        id: `reach-${Date.now()}`,
+        id: crypto.randomUUID(),
         date: new Date(),
         note: quickReachoutData.note,
         // Audit trail: if the user tapped "Clean up with AI", store their
@@ -949,13 +949,11 @@ export function Dashboard() {
         donation: includeDonation ? donationData : undefined,
       };
 
-      const updatedReachouts = [...quickReachoutContact.reachouts, reachout];
-
       const contactName = `${quickReachoutContact.firstName || ''} ${quickReachoutContact.lastName || ''}`.trim()
         || quickReachoutContact.email
         || 'contact';
       await api.queuePatch(`/contacts/${quickReachoutContact.id}`, {
-        reachouts: updatedReachouts,
+        visitChange: { action: 'add', visit: reachout },
         lastReachoutDate: new Date(),
       }, { label: `Log visit · ${contactName}` });
 

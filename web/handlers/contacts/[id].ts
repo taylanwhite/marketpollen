@@ -1,3 +1,4 @@
+import { legacyAddition, writeVisit, VisitConflict, type VisitChange, type VisitInput } from '../lib/visit-write.js';
 import { VercelRequest, VercelResponse } from '@vercel/node';
 import { prisma } from '../lib/db.js';
 import { getAuthUid } from '../lib/auth.js';
@@ -5,7 +6,7 @@ import { canAccessStore, canViewStore, rejectIfStoreLocked } from '../lib/store-
 import { contactInclude, contactToJson } from '../lib/contact-json.js';
 import { anyBusinessInStore, syncContactBusinesses } from '../lib/contact-businesses.js';
 import { contactProfileData } from '../lib/contact-profile.js';
-import { completeOpenFollowUps, latestVisitWithBites, markLatestVisitFollowedUp } from '../lib/follow-up-sync.js';
+import { markLatestVisitFollowedUp } from '../lib/follow-up-sync.js';
 import {
   MAX_CADENCES_PER_CONTACT,
   MAX_CADENCE_NOTE,
@@ -62,7 +63,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       businessIds?: string[];
       /** A follow-up with this contact was completed on the Plan tab. */
       followUpDone?: boolean;
-      reachouts?: Array<{ date: string | Date; note: string; rawNotes?: string | null; createdBy?: string; type?: string; donation?: { freeBundletCard?: number; dozenBundtinis?: number; cake8inch?: number; cake10inch?: number; sampleTray?: number; bundtletTower?: number; customItems?: Record<string, number>; cakesDonatedNotes?: string; orderedFromUs?: boolean; followedUp?: boolean; noFollowUp?: boolean } }>;
+      reachouts?: VisitInput[];
+      visitChange?: VisitChange;
+
     };
 
     const updateData: Parameters<typeof prisma.contact.update>[0]['data'] = {};
@@ -90,7 +93,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (body.suggestedFollowUpPriority !== undefined) updateData.suggested_follow_up_priority = body.suggestedFollowUpPriority;
     // Repeating follow-ups. Changes are saved now and put on the calendar at
     // the end, after any new visit below restarts the countdown.
-    let cadencesToSchedule: string[] = [];
+    const cadencesToSchedule: string[] = [];
     let cadenceInput = Array.isArray(body.followUpCadences) ? body.followUpCadences : null;
     if (!cadenceInput && body.followUpEveryDays !== undefined) {
       // Old clients only knew one schedule: it edits the first and keeps the rest.
@@ -143,7 +146,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
     if (body.lastReachoutDate !== undefined) updateData.last_reachout_date = body.lastReachoutDate == null ? null : (body.lastReachoutDate instanceof Date ? body.lastReachoutDate : new Date(body.lastReachoutDate));
 
-    if (Object.keys(updateData).length > 0) {
+    const hasVisit = body.visitChange || Array.isArray(body.reachouts);
+    let savedVisitId: string | undefined;
+    if (!hasVisit && Object.keys(updateData).length > 0) {
       await prisma.contact.update({ where: { id }, data: updateData });
     }
     if (linkedBusinesses) {
@@ -155,89 +160,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       await markLatestVisitFollowedUp(id);
     }
 
-    if (Array.isArray(body.reachouts)) {
-      const existing = await prisma.reachout.findMany({ where: { contact_id: id } });
-      const previousNoFollowUp = existing.filter((r) => r.no_follow_up).length;
-      const wasFollowedUp = latestVisitWithBites(existing)?.followed_up === true;
-      const isNewReachout = body.reachouts.length > existing.length;
-
-      await prisma.reachout.deleteMany({ where: { contact_id: id } });
-      for (const r of body.reachouts) {
-        const d = r.donation || {};
-        const date = r.date instanceof Date ? r.date : new Date(r.date);
-        const noFollowUp = d.noFollowUp === true;
-        await prisma.reachout.create({
-          data: {
-            contact_id: id,
-            date,
-            note: r.note || '',
-            raw_notes: r.rawNotes ?? null,
-            created_by: r.createdBy || uid,
-            type: (r.type as 'call' | 'email' | 'meeting' | 'other') || 'other',
-            free_bundlet_card: d.freeBundletCard ?? 0,
-            dozen_bundtinis: d.dozenBundtinis ?? 0,
-            cake_8inch: d.cake8inch ?? 0,
-            cake_10inch: d.cake10inch ?? 0,
-            sample_tray: d.sampleTray ?? 0,
-            bundtlet_tower: d.bundtletTower ?? 0,
-            cakes_donated_notes: d.cakesDonatedNotes ?? null,
-            ordered_from_us: d.orderedFromUs === true,
-            followed_up: noFollowUp ? false : d.followedUp === true,
-            no_follow_up: noFollowUp,
-            custom_donations: d.customItems && Object.keys(d.customItems).length > 0 ? d.customItems : undefined,
-          },
-        });
+    if (hasVisit) {
+      let result;
+      try {
+        const change = body.visitChange ?? legacyAddition(body.reachouts!);
+        result = await writeVisit(id, uid, change, updateData, !body.visitChange);
+      } catch (err) {
+        if (err instanceof VisitConflict) return res.status(409).json({ error: err.message });
+        throw err;
       }
-
-      // "Followed up" ticked on the latest visit with bites: the Plan tab's
-      // open follow-up with this contact is done too.
-      const nowFollowedUp = latestVisitWithBites(await prisma.reachout.findMany({ where: { contact_id: id } }))?.followed_up === true;
-      if (nowFollowedUp && !wasFollowedUp) await completeOpenFollowUps(id);
-
-      const nextNoFollowUp = body.reachouts.filter((r) => r.donation?.noFollowUp === true).length;
-      if (nextNoFollowUp > previousNoFollowUp) {
-        await prisma.calendarEvent.updateMany({
-          where: {
-            contact_id: id,
-            type: 'followup',
-            status: 'scheduled',
-          },
-          data: {
-            status: 'cancelled',
-            cancelled_at: new Date(),
-          },
-        });
-        // "No follow-up" also stops every repeating schedule.
-        const all = await prisma.followUpCadence.findMany({ where: { contact_id: id }, select: { id: true } });
-        await removeCadences(id, all.map((c) => c.id));
-        await prisma.contact.update({
-          where: { id },
-          data: {
-            suggested_follow_up_date: null,
-            suggested_follow_up_method: null,
-            suggested_follow_up_note: null,
-            suggested_follow_up_priority: null,
-          },
-        });
-        cadencesToSchedule = [];
-      } else if (isNewReachout) {
-        // A new visit restarts the countdown on every schedule.
-        const all = await prisma.followUpCadence.findMany({ where: { contact_id: id }, select: { id: true } });
-        cadencesToSchedule = all.map((c) => c.id);
-      }
-
-      if (isNewReachout) {
-        await prisma.calendarEvent.updateMany({
-          where: {
-            contact_id: id,
-            status: 'scheduled',
-          },
-          data: {
-            status: 'completed',
-            completed_at: new Date(),
-          },
-        });
-      }
+      savedVisitId = result.id;
     }
 
     if (cadencesToSchedule.length) await scheduleCadences(id, uid, cadencesToSchedule);
@@ -246,7 +178,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       where: { id },
       include: contactInclude,
     });
-    return res.status(200).json(contactToJson(updated!));
+    return res.status(200).json({ ...contactToJson(updated!), savedVisitId });
   }
 
   if (req.method === 'DELETE') {

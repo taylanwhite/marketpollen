@@ -67,12 +67,8 @@ export function UserMenu({ currentStore, hasMultipleStores }: UserMenuProps) {
   const handleLogout = async () => {
     handleClose();
 
-    // If the marketer has un-synced field work, give them a chance to wait
-    // for sync before we wipe the IndexedDB. Without this check, logging out
-    // on a flaky network would silently destroy queued contacts, reachouts,
-    // and follow-up events — exactly the data this app is built to protect.
     if (pendingCount > 0) {
-      const message = `You have ${pendingCount} change${pendingCount === 1 ? '' : 's'} that haven't synced yet. Signing out will lose them.\n\nSign out anyway?`;
+      const message = `You have ${pendingCount} change${pendingCount === 1 ? '' : 's'} that haven't synced yet. They will stay on this device. Return to the same account to sync them.\n\nSign out anyway?`;
       if (!window.confirm(message)) {
         // Best-effort: kick the queue while we still have a token.
         sync().catch(() => {});
@@ -83,8 +79,6 @@ export function UserMenu({ currentStore, hasMultipleStores }: UserMenuProps) {
     try {
       localStorage.removeItem('selectedStoreId');
       localStorage.removeItem('selectedOrgId');
-      // Drop the offline outbox + API response cache so the next user on a
-      // shared device doesn't see this user's data.
       await clearLocalUserData();
       await signOut();
       navigate('/login');

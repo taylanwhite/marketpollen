@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { api } from '../api/client';
-import { Contact } from '../types';
 import { useOffline } from '../contexts/OfflineContext';
 import { OnlineOnlyNotice } from './OnlineOnlyNotice';
 import {
@@ -78,17 +77,8 @@ export function GenerateEmailDialog({ open, onClose, contactId, contactName, onR
     setLogging(true);
     setError('');
     try {
-      const contact = await api.get<Contact>(`/contacts/${contactId}`);
-      const existingReachouts = (contact.reachouts || []).map(r => ({
-        date: r.date,
-        note: r.note || '',
-        rawNotes: r.rawNotes ?? null,
-        createdBy: r.createdBy,
-        type: r.type || 'other',
-        donation: r.donation,
-      }));
-
       const newReachout = {
+        id: crypto.randomUUID(),
         date: new Date().toISOString(),
         note: `[Email] Subject: ${draft.subject}\n\n${draft.body}`,
         type: 'email' as const,
@@ -96,7 +86,7 @@ export function GenerateEmailDialog({ open, onClose, contactId, contactName, onR
 
       await api.queuePatch(`/contacts/${contactId}`, {
         lastReachoutDate: new Date().toISOString(),
-        reachouts: [...existingReachouts, newReachout],
+        visitChange: { action: 'add', visit: newReachout },
       }, { label: `Log email · ${contactName || 'contact'}` });
 
       setLogged(true);

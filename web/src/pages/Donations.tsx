@@ -289,22 +289,10 @@ export function Donations() {
 
     haptics.tap();
     try {
-      const updatedReachouts = row.contact.reachouts.map(r => {
-        if (r.id === row.reachout.id && r.donation) {
-          return {
-            ...r,
-            donation: {
-              ...r.donation,
-              followedUp: status === 'yes',
-              noFollowUp: status === 'none',
-            },
-          };
-        }
-        return r;
-      });
-
+      const before = row.reachout;
+      const visit = { ...before, donation: { ...row.reachout.donation, followedUp: status === 'yes', noFollowUp: status === 'none' } };
       await api.queuePatch(`/contacts/${row.contact.id}`, {
-        reachouts: updatedReachouts,
+        visitChange: { action: 'edit', before, visit },
       }, { label: status === 'none' ? 'Mark no follow-up' : 'Update follow-up' });
 
       bumpDataVersion();
@@ -319,21 +307,10 @@ export function Donations() {
 
     haptics.tap();
     try {
-      const updatedReachouts = row.contact.reachouts.map(r => {
-        if (r.id === row.reachout.id && r.donation) {
-          return {
-            ...r,
-            donation: {
-              ...r.donation,
-              orderedFromUs: !r.donation.orderedFromUs,
-            },
-          };
-        }
-        return r;
-      });
-
+      const before = row.reachout;
+      const visit = { ...before, donation: { ...row.reachout.donation, orderedFromUs: !row.reachout.donation.orderedFromUs } };
       await api.queuePatch(`/contacts/${row.contact.id}`, {
-        reachouts: updatedReachouts,
+        visitChange: { action: 'edit', before, visit },
       }, { label: 'Toggle ordered' });
 
       bumpDataVersion();
@@ -472,18 +449,10 @@ export function Donations() {
     setEditError('');
 
     try {
-      const updatedReachouts = editingDonation.contact.reachouts.map(r => {
-        if (r.id === editingDonation.reachout.id) {
-          return {
-            ...r,
-            donation: editDonationData,
-          };
-        }
-        return r;
-      });
-
+      const before = editingDonation.reachout;
+      const visit = { ...before, donation: editDonationData };
       await api.queuePatch(`/contacts/${editingDonation.contact.id}`, {
-        reachouts: updatedReachouts,
+        visitChange: { action: 'edit', before, visit },
       }, { label: 'Edit bites' });
 
       // Calculate the difference in mouths and trigger refresh
