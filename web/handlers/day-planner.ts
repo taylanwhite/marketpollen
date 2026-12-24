@@ -1,11 +1,16 @@
 import { VercelRequest, VercelResponse } from '@vercel/node';
-import OpenAI from 'openai';
+import type OpenAI from 'openai';
 import { prisma } from './lib/db.js';
+import { generateText, getOpenAI } from './lib/ai.js';
 import { getAuthUid } from './lib/auth.js';
 import { canViewStore } from './lib/store-access.js';
 import { loadPlan, parseDateKey } from './lib/plan-stops.js';
 
 const MAX_EMAIL_DRAFTS = 5;
+// The page shows nothing until this handler answers. Without a draft, it shows
+// an Email button that writes one on demand.
+const DRAFT_WAIT_MS = 4_000;
+
 function donationSkipsFollowUp(contact: {
   reachouts?: Array<{
     date: Date;
@@ -53,15 +58,10 @@ Suggested follow-up context: ${suggestedMessage || 'General check-in'}
 
 Write a short email body (2-4 sentences) that the marketer can copy and paste. Do not include subject line or "Hi X" - only the body. Keep it friendly and concise.`;
   try {
-    const res = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      messages: [{ role: 'user', content: prompt }],
-      temperature: 0.6,
-      max_tokens: 200,
-    });
-    const body = res.choices?.[0]?.message?.content?.trim();
-    return body || '';
-  } catch {
+    return await generateText(openai, prompt, 400, DRAFT_WAIT_MS);
+  } catch (err) {
+    // The plan still loads without a draft, but leave a trace of why.
+    console.error('day-planner email draft failed:', err);
     return '';
   }
 }
@@ -190,20 +190,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     // Generate draft emails for email-type tasks (max MAX_EMAIL_DRAFTS)
-    const openaiApiKey = process.env.OPENAI_API_KEY;
-    if (openaiApiKey && followUpTasks.length > 0) {
-      const openai = new OpenAI({ apiKey: openaiApiKey });
-      let emailCount = 0;
-      for (const task of followUpTasks) {
-        if (task.method !== 'email' || emailCount >= MAX_EMAIL_DRAFTS) continue;
-        const contact = contactMap.get(task.contactId);
-        const reachoutNotes = contact?.reachouts?.[0]?.note || '';
+    const openai = getOpenAI();
+    if (openai) {
+      const emailTasks = followUpTasks.filter((task) => task.method === 'email').slice(0, MAX_EMAIL_DRAFTS);
+      await Promise.all(emailTasks.map(async (task) => {
+        const reachoutNotes = contactMap.get(task.contactId)?.reachouts?.[0]?.note || '';
         const draft = await generateFollowUpEmailDraft(task.contactName, reachoutNotes, task.message, openai);
-        if (draft) {
-          task.draftEmail = draft;
-          emailCount++;
-        }
-      }
+        if (draft) task.draftEmail = draft;
+      }));
     }
 
     // Driving order is the stops this person saved for the day, in their order.

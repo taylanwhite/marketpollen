@@ -1,9 +1,10 @@
 import OpenAI from 'openai';
 import './auth.js'; // loads .env for local runs
 
-// Cheap, current OpenAI model for pulling fields out of visit notes and
-// business cards. Reads images and supports strict JSON answers.
-export const EXTRACTION_MODEL = 'gpt-6-luna';
+// Cheap, quick OpenAI model used for every AI feature. Reads images and supports
+// strict JSON answers. It is a reasoning model: send max_completion_tokens (not
+// max_tokens) and leave temperature out.
+const AI_MODEL = 'gpt-6-luna';
 
 let client: OpenAI | null = null;
 
@@ -14,13 +15,34 @@ export function getOpenAI(): OpenAI | null {
   return client;
 }
 
+/**
+ * Every AI request goes through here. Asks for OpenAI's Fast mode ("priority"
+ * in this SDK version): twice the price, answers sooner, and on this model
+ * still only a dollar or two every 90 days at current use. If OpenAI turns the
+ * request down, it is asked once more at normal speed.
+ */
+export async function askAi(
+  openai: OpenAI,
+  request: Omit<OpenAI.Chat.ChatCompletionCreateParamsNonStreaming, 'model' | 'service_tier'>,
+  options?: OpenAI.RequestOptions,
+): Promise<OpenAI.Chat.ChatCompletion> {
+  const body = { ...request, model: AI_MODEL };
+  try {
+    return await openai.chat.completions.create({ ...body, service_tier: 'priority' }, options);
+  } catch (err) {
+    if (!(err instanceof OpenAI.BadRequestError || err instanceof OpenAI.PermissionDeniedError)) throw err;
+    console.error('AI request refused in Fast mode, trying normal speed:', err.message);
+    return openai.chat.completions.create(body, options);
+  }
+}
+
 type Schema = Record<string, any>;
 
 /**
  * OpenAI's strict JSON mode needs every property listed as required. Fields
  * that are optional in our schema become "may be null" instead.
  */
-function strictSchema(schema: Schema): Schema {
+export function strictSchema(schema: Schema): Schema {
   if (schema.type === 'array' && schema.items) return { ...schema, items: strictSchema(schema.items) };
   if (schema.type !== 'object' || !schema.properties) return schema;
   const required = new Set<string>(schema.required || []);
@@ -62,12 +84,14 @@ export async function extractJson<T>(
     system: string;
     content: string | OpenAI.Chat.ChatCompletionContentPart[];
     schema: Schema;
+    /** How much the model thinks first. More is slower and is billed as output. */
+    effort?: 'none' | 'low' | 'medium';
+    maxTokens?: number;
   },
 ): Promise<T> {
-  const response = await openai.chat.completions.create({
-    model: EXTRACTION_MODEL,
-    max_completion_tokens: 16000,
-    reasoning_effort: 'medium',
+  const response = await askAi(openai, {
+    max_completion_tokens: opts.maxTokens ?? 16000,
+    reasoning_effort: opts.effort ?? 'medium',
     messages: [
       { role: 'system', content: opts.system },
       { role: 'user', content: opts.content },
@@ -79,10 +103,26 @@ export async function extractJson<T>(
   });
   const choice = response.choices[0];
   if (choice?.message?.refusal) throw new Error('AI declined to read this. Fill the fields in by hand.');
-  if (choice?.finish_reason === 'length') throw new Error('AI answer was cut off. Try shorter notes.');
+  if (choice?.finish_reason === 'length') throw new Error('AI answer was cut off. Try again with less text.');
   const text = choice?.message?.content;
   if (!text) throw new Error('AI returned no answer');
   return dropNulls(JSON.parse(text)) as T;
+}
+
+/** One short piece of writing, like an email draft. Answers without thinking first, to keep it quick. */
+export async function generateText(
+  openai: OpenAI,
+  prompt: string,
+  maxTokens: number,
+  /** Give up after this long, for text the page can do without. */
+  giveUpAfterMs?: number,
+): Promise<string> {
+  const response = await askAi(openai, {
+    max_completion_tokens: maxTokens,
+    reasoning_effort: 'none',
+    messages: [{ role: 'user', content: prompt }],
+  }, giveUpAfterMs ? { timeout: giveUpAfterMs, maxRetries: 0 } : undefined);
+  return response.choices[0]?.message?.content?.trim() || '';
 }
 
 /** Plain-English message for an error from the OpenAI API. */

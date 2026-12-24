@@ -8,17 +8,11 @@ export interface ChatMessage {
 
 async function chatCompletion(
   messages: ChatMessage[],
-  options?: {
-    temperature?: number;
-    maxTokens?: number;
-    jsonMode?: boolean;
-  }
+  options?: { jsonMode?: boolean }
 ): Promise<string> {
   try {
     const data = await api.post<{ content: string }>('/chat-completion', {
       messages,
-      temperature: options?.temperature,
-      maxTokens: options?.maxTokens,
       jsonMode: options?.jsonMode,
     });
 
@@ -128,6 +122,10 @@ export async function generateFollowUpSuggestion(contact: {
     .join('\n');
 
   const now = new Date();
+  // Work in the marketer's own calendar days. A bare YYYY-MM-DD, or
+  // toISOString(), would shift the day in US time zones.
+  const dayKey = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const lastReachout = contact.reachouts.length > 0 
     ? (contact.reachouts[contact.reachouts.length - 1].date instanceof Date 
         ? contact.reachouts[contact.reachouts.length - 1].date 
@@ -177,7 +175,7 @@ TIMING INTELLIGENCE:
   if (hasPhone) availableMethods.push('call', 'text');
   availableMethods.push('meeting', 'other');
   
-  const currentDateStr = now.toISOString().split('T')[0];
+  const currentDateStr = dayKey(now);
   const currentDateReadable = now.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
   
   const userPrompt = `TODAY: ${currentDateReadable} (${currentDateStr})
@@ -202,7 +200,7 @@ Suggest the best follow-up date, method, and message. The date must be after tod
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
     ],
-    { jsonMode: true, temperature: 0.7, maxTokens: 300 }
+    { jsonMode: true }
   );
 
   const result = JSON.parse(response);
@@ -217,24 +215,14 @@ Suggest the best follow-up date, method, and message. The date must be after tod
     result.reason = (result.reason || '') + ' (Changed from call/text - no phone available)';
   }
   
-  const suggestedDate = new Date(result.suggestedDate);
+  const daysFromToday = (days: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
+
+  const suggestedDate = new Date(`${result.suggestedDate}T00:00:00`);
   if (isNaN(suggestedDate.getTime())) {
-    const fallbackDate = new Date(now);
-    fallbackDate.setDate(fallbackDate.getDate() + 3);
-    result.suggestedDate = fallbackDate.toISOString().split('T')[0];
-  } else {
-    const normalizedSuggested = new Date(suggestedDate.getFullYear(), suggestedDate.getMonth(), suggestedDate.getDate());
-    const normalizedNow = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const daysDiff = Math.floor((normalizedSuggested.getTime() - normalizedNow.getTime()) / (1000 * 60 * 60 * 24));
-    
-    if (daysDiff < 1) {
-      const minDate = new Date(now);
-      minDate.setDate(minDate.getDate() + 1);
-      result.suggestedDate = minDate.toISOString().split('T')[0];
-      result.reason = (result.reason || '') + ' (Adjusted to minimum 1 day in future)';
-    } else {
-      result.suggestedDate = suggestedDate.toISOString().split('T')[0];
-    }
+    result.suggestedDate = dayKey(daysFromToday(3));
+  } else if (suggestedDate < daysFromToday(1)) {
+    result.suggestedDate = dayKey(daysFromToday(1));
+    result.reason = (result.reason || '') + ' (Adjusted to minimum 1 day in future)';
   }
 
   return result;

@@ -1,5 +1,6 @@
 import { VercelRequest, VercelResponse } from '@vercel/node';
-import OpenAI from 'openai';
+import { aiErrorMessage, askAi, getOpenAI, strictSchema } from './lib/ai.js';
+import { getAuthUid } from './lib/auth.js';
 
 interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -8,70 +9,58 @@ interface ChatMessage {
 
 interface RequestBody {
   messages: ChatMessage[];
-  temperature?: number;
-  maxTokens?: number;
   jsonMode?: boolean;
 }
 
-export default async function handler(
-  req: VercelRequest,
-  res: VercelResponse
-) {
-  // Only allow POST requests
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
-  }
+// A follow-up suggestion is a few sentences. The cap is set here, not by the
+// caller, so one request can't run up a large bill.
+const MAX_ANSWER_TOKENS = 1000;
 
-  // Verify user is authenticated (token presence check)
-  // Token is verified by Clerk in the auth middleware
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Unauthorized - Authentication required' });
-  }
+// The app only asks for JSON when it wants a follow-up suggestion
+// (generateFollowUpSuggestion in src/utils/openai.ts).
+const FOLLOW_UP_SCHEMA = strictSchema({
+  type: 'object',
+  properties: {
+    suggestedDate: { type: 'string', description: 'YYYY-MM-DD' },
+    suggestedMethod: { type: 'string', enum: ['email', 'call', 'meeting', 'text'] },
+    message: { type: 'string' },
+    priority: { type: 'string', enum: ['low', 'medium', 'high'] },
+    reason: { type: 'string' },
+  },
+  required: ['suggestedDate', 'suggestedMethod', 'message', 'priority', 'reason'],
+});
 
-  // Verify OpenAI API key is configured
-  const openaiApiKey = process.env.OPENAI_API_KEY;
-  if (!openaiApiKey) {
-    console.error('OPENAI_API_KEY is not configured');
-    return res.status(500).json({ 
-      error: 'OpenAI API key is not configured. Please set OPENAI_API_KEY environment variable.' 
-    });
-  }
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  // Initialize OpenAI client
-  const openai = new OpenAI({
-    apiKey: openaiApiKey,
-  });
+  const uid = await getAuthUid(req);
+  if (!uid) return res.status(401).json({ error: 'Unauthorized' });
+
+  const openai = getOpenAI();
+  if (!openai) return res.status(500).json({ error: 'OpenAI API key is not configured' });
+
+  const { messages, jsonMode } = (req.body || {}) as RequestBody;
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return res.status(400).json({ error: 'Messages array is required and must not be empty' });
+  }
 
   try {
-    const { messages, temperature, maxTokens, jsonMode }: RequestBody = req.body;
-
-    // Validate request
-    if (!messages || !Array.isArray(messages) || messages.length === 0) {
-      return res.status(400).json({ 
-        error: 'Messages array is required and must not be empty' 
-      });
-    }
-
-    // Call OpenAI API
-    const response = await openai.chat.completions.create({
-      model: 'gpt-4o-mini', // Cost-effective model
-      messages: messages as any,
-      temperature: temperature ?? 0.7,
-      max_tokens: maxTokens,
-      response_format: jsonMode ? { type: 'json_object' } : undefined,
+    // No thinking first: saving a visit waits at most 5 seconds for this.
+    const response = await askAi(openai, {
+      messages,
+      max_completion_tokens: MAX_ANSWER_TOKENS,
+      reasoning_effort: 'none',
+      response_format: jsonMode
+        ? { type: 'json_schema', json_schema: { name: 'follow_up', strict: true, schema: FOLLOW_UP_SCHEMA } }
+        : undefined,
     });
-
-    const content = response.choices[0]?.message?.content || '';
 
     return res.status(200).json({
-      content,
+      content: response.choices[0]?.message?.content || '',
       usage: response.usage,
     });
-  } catch (error: any) {
-    console.error('OpenAI API Error:', error);
-    return res.status(500).json({ 
-      error: `AI completion failed: ${error.message || 'Unknown error'}` 
-    });
+  } catch (err) {
+    console.error('chat-completion error:', err);
+    return res.status(500).json({ error: aiErrorMessage(err) });
   }
 }

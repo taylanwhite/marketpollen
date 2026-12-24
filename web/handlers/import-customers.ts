@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
 import { VercelRequest, VercelResponse } from '@vercel/node';
-import OpenAI from 'openai';
+import type OpenAI from 'openai';
 import { prisma } from './lib/db.js';
+import { aiErrorMessage, extractJson, getOpenAI } from './lib/ai.js';
 import { getAuthUid } from './lib/auth.js';
 import { canAccessStore, rejectIfStoreLocked } from './lib/store-access.js';
 import {
@@ -79,36 +80,58 @@ function aiRowsFrom(raw: unknown): SheetRow[] {
   return rows;
 }
 
-async function readBatchWithAi(openai: OpenAI, csv: string): Promise<SheetRow[]> {
-  const response = await openai.chat.completions.create({
-    model: 'gpt-4o-mini',
-    temperature: 0.1,
-    max_tokens: 12000,
-    response_format: { type: 'json_object' },
-    messages: [
-      {
-        role: 'system',
-        content: [
-          'You turn a messy customer spreadsheet into JSON for a bakery marketing app.',
-          'Return JSON with this shape: {"customers":[{"businessName":"","address":"","city":"","state":"","zipCode":"","contacts":[{"firstName":"","lastName":"","email":"","phone":"","notes":""}]}]}',
-          'Rules:',
-          '- businessName is required. Skip blank rows, totals, and header rows.',
-          '- The first line may be the header row; use it to understand the columns.',
-          '- Group rows for the same business into one customer with multiple contacts.',
-          '- Split a full name into firstName and lastName.',
-          '- state should be a 2-letter US code when the sheet makes that obvious.',
-          '- Copy only values that are in the sheet. Do not invent emails, phones, addresses, or people.',
-          '- notes is only for extra facts already in the row, such as a title or a comment.',
-        ].join('\n'),
+const textField = { type: 'string' };
+const CUSTOMERS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    customers: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          businessName: textField,
+          address: textField,
+          city: textField,
+          state: textField,
+          zipCode: textField,
+          contacts: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: { firstName: textField, lastName: textField, email: textField, phone: textField, notes: textField },
+              required: [],
+            },
+          },
+        },
+        required: ['businessName', 'contacts'],
       },
-      { role: 'user', content: csv },
-    ],
-  });
-  const content = response.choices[0]?.message?.content || '';
-  const start = content.indexOf('{');
-  const end = content.lastIndexOf('}');
-  if (start < 0 || end < start) throw new Error('Could not read that spreadsheet');
-  return aiRowsFrom(JSON.parse(content.slice(start, end + 1)));
+    },
+  },
+  required: ['customers'],
+};
+
+async function readBatchWithAi(openai: OpenAI, csv: string): Promise<SheetRow[]> {
+  return aiRowsFrom(await extractJson<unknown>(openai, {
+    name: 'customer_sheet',
+    effort: 'low',
+    system: [
+      'You turn a messy customer spreadsheet into a customer list for a bakery marketing app.',
+      'Rules:',
+      '- businessName is required. Skip blank rows, totals, and header rows.',
+      '- The first line may be the header row; use it to understand the columns.',
+      '- Group rows for the same business into one customer with multiple contacts.',
+      '- Split a full name into firstName and lastName.',
+      '- state should be a 2-letter US code when the sheet makes that obvious.',
+      '- Copy only values that are in the sheet. Do not invent emails, phones, addresses, or people.',
+      '- notes is only for extra facts already in the row, such as a title or a comment.',
+      '- Leave out any field the row does not have.',
+    ].join('\n'),
+    content: csv,
+    schema: CUSTOMERS_SCHEMA,
+  }));
 }
 
 function toCsv(rows: string[][]): string {
@@ -118,9 +141,8 @@ function toCsv(rows: string[][]): string {
 }
 
 async function readWithAi(grid: string[][]): Promise<SheetRow[]> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error('OpenAI API key is not configured');
-  const openai = new OpenAI({ apiKey });
+  const openai = getOpenAI();
+  if (!openai) throw new Error('OpenAI API key is not configured');
 
   // Every batch gets the first line too, since it is usually the header row.
   const [first, ...rest] = grid.slice(0, MAX_IMPORT_ROWS + 1);
@@ -211,8 +233,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const rows = markOnFile(sheetRows, await loadIndex(storeId));
       return res.status(200).json({ rows, readBy: known ? 'columns' : 'ai' });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Could not read that spreadsheet';
-      return res.status(500).json({ error: message });
+      console.error('import-customers preview error:', err);
+      return res.status(500).json({ error: aiErrorMessage(err) });
     }
   }
 

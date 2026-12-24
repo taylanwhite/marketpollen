@@ -169,6 +169,7 @@ export function Dashboard() {
   const [followUpDialogOpen, setFollowUpDialogOpen] = useState(false);
   const [followUpDialogContact, setFollowUpDialogContact] = useState<Contact | null>(null);
   const [followUpLoading, setFollowUpLoading] = useState(false);
+  const [followUpError, setFollowUpError] = useState('');
   const [copyToastOpen, setCopyToastOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [showNoDonationsOnly, setShowNoDonationsOnly] = useState(false);
@@ -625,6 +626,7 @@ export function Dashboard() {
     setFollowUpDialogContact(null);
     setFollowUpSuggestions([]);
     setFollowUpLoading(false);
+    setFollowUpError('');
     setAddedToCalendar(false);
     setCustomFollowUpDate('');
   };
@@ -633,6 +635,7 @@ export function Dashboard() {
     if (!followUpDialogContact) return;
 
     setFollowUpLoading(true);
+    setFollowUpError('');
     setAddedToCalendar(false);
     try {
       const aiSuggestion = await generateFollowUpSuggestion({
@@ -650,10 +653,8 @@ export function Dashboard() {
         phone: followUpDialogContact.phone || undefined,
       });
 
-      // Normalize date to midnight local time to avoid timezone issues
-      const suggestedDate = new Date(aiSuggestion.suggestedDate);
-      const normalizedDate = new Date(suggestedDate);
-      normalizedDate.setHours(0, 0, 0, 0);
+      // A bare YYYY-MM-DD is read as UTC, which is the day before in the US.
+      const normalizedDate = new Date(`${aiSuggestion.suggestedDate}T00:00:00`);
 
       await api.queuePatch(`/contacts/${followUpDialogContact.id}`, {
         suggestedFollowUpDate: normalizedDate,
@@ -689,6 +690,7 @@ export function Dashboard() {
       ));
     } catch (error) {
       console.error('Error regenerating follow-up suggestion:', error);
+      setFollowUpError("Couldn't write a suggestion. Try again in a moment.");
     } finally {
       setFollowUpLoading(false);
     }
@@ -1889,6 +1891,7 @@ export function Dashboard() {
               </Button>
             </Box>
 
+            {followUpError && <Alert severity="error" sx={{ mb: 2 }}>{followUpError}</Alert>}
             {followUpLoading ? (
               <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', py: 4 }}>
                 <CircularProgress sx={{ mb: 2 }} />

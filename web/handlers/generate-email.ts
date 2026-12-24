@@ -1,6 +1,6 @@
 import { VercelRequest, VercelResponse } from '@vercel/node';
-import OpenAI from 'openai';
 import { prisma } from './lib/db.js';
+import { aiErrorMessage, generateText, getOpenAI } from './lib/ai.js';
 import { getAuthUid } from './lib/auth.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -9,8 +9,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const uid = await getAuthUid(req);
   if (!uid) return res.status(401).json({ error: 'Unauthorized' });
 
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) return res.status(500).json({ error: 'OpenAI API key is not configured' });
+  const openai = getOpenAI();
+  if (!openai) return res.status(500).json({ error: 'OpenAI API key is not configured' });
 
   const { contactId, customPrompt } = req.body as { contactId: string; customPrompt?: string };
   if (!contactId) return res.status(400).json({ error: 'contactId is required' });
@@ -100,15 +100,7 @@ Write a professional but warm email. Include a subject line on the first line pr
 
 Do NOT include "Dear" or "To whom it may concern". Start with "Hi ${contactName}," or similar.`;
 
-    const openai = new OpenAI({ apiKey });
-    const completion = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      messages: [{ role: 'user', content: prompt }],
-      temperature: 0.7,
-      max_tokens: 500,
-    });
-
-    const raw = completion.choices[0]?.message?.content?.trim() || '';
+    const raw = await generateText(openai, prompt, 1000);
 
     let subject = '';
     let body = raw;
@@ -119,8 +111,8 @@ Do NOT include "Dear" or "To whom it may concern". Start with "Hi ${contactName}
     }
 
     return res.status(200).json({ subject, body, contactName, businessName });
-  } catch (err: any) {
+  } catch (err) {
     console.error('generate-email error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to generate email' });
+    return res.status(500).json({ error: aiErrorMessage(err) });
   }
 }
